@@ -1052,11 +1052,7 @@ bool DrawRenderer::DrawUnchecked(const rg::RegisterFile& regs, const TranslatedS
           kUiVertexShaders.end();
   const bool ui_squeeze_x = scale_x > scale_y && ui_shader;
   const bool ui_squeeze_y =
-      scale_x < scale_y && ui_shader &&
-      ([] {
-        static const bool custom = rex::cvar::Query<double>("ultrawide_target_aspect") > 0.0;
-        return custom;
-      })();
+      targets.center_ui_vertically && scale_x < scale_y && ui_shader;
   const float ui_center_x = 0.5f * float(host_x(targets.width));
   const float ui_factor_x = scale_y / scale_x;
   const float ui_center_y = 0.5f * float(host_y(targets.height));
@@ -1069,7 +1065,13 @@ bool DrawRenderer::DrawUnchecked(const rg::RegisterFile& regs, const TranslatedS
     vp.Height *= ui_factor_y;
   } else if (video_planes >= 3 && video_luma && scale_x != scale_y) {
     // Squeeze around the render target's centre back to the 16:9 shape:
-    // pillarbox on wider aspects, letterbox on narrower ones.
+    // pillarbox on wider aspects, letterbox on narrower ones. The video covers
+    // the whole guest frame, so clear first: the bars outside the squeezed
+    // viewport would otherwise keep the last 3D frame.
+    if (rtvs[0]) {
+      const float black[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+      m.context->ClearRenderTarget(rtvs[0], black, dl::RESOURCE_STATE_TRANSITION_MODE_TRANSITION);
+    }
     if (scale_x > scale_y) {
       float squeeze = scale_y / scale_x;
       float center = 0.5f * float(host_x(targets.width));

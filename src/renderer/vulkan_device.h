@@ -36,7 +36,12 @@ class VulkanDevice {
   void SetDisplayAspect(double aspect, bool letterbox);
 
   // Blits a shader-resource view to the swapchain (letterboxed) and presents.
+  // With FSR on and a source smaller or larger than the picture, it is scaled
+  // with AMD FSR 1 (EASU, then RCAS sharpening) instead of bilinear filtering.
   bool PresentTexture(Diligent::ITextureView* srv, uint32_t sync_interval = 1);
+
+  // FSR 1 for PresentTexture; sharpness in stops (0 = sharpest, 2 = soft).
+  void SetFsr(bool enabled, float sharpness);
 
   // One triangle covering the target, shaded by `pixel_source` (GLSL) into a
   // single render target, no depth; resources default to dynamic. The
@@ -65,6 +70,9 @@ class VulkanDevice {
 
  private:
   bool CreateBlitPipeline();
+  bool CreateFsrPipelines();
+  bool PresentFsr(Diligent::ITextureView* srv, uint32_t x, uint32_t y, uint32_t width,
+                  uint32_t height);
 
   struct Impl;
   std::unique_ptr<Impl> impl_;

@@ -23,6 +23,7 @@
 #include "Graphics/GraphicsEngine/interface/Fence.h"
 #include "Graphics/GraphicsEngine/interface/PipelineState.h"
 #include "Graphics/GraphicsEngine/interface/PipelineStateCache.h"
+#include "Graphics/GraphicsEngine/interface/Query.h"
 #include "Graphics/GraphicsEngine/interface/RenderDevice.h"
 #include "Graphics/GraphicsEngine/interface/Sampler.h"
 #include "Graphics/GraphicsEngine/interface/ShaderResourceBinding.h"
@@ -90,6 +91,24 @@ REXCVAR_DEFINE_INT32(dante_shadow_scale, 2, "Graphics",
 
 REXCVAR_DEFINE_BOOL(dante_smaa, true, "Graphics",
                     "renderer=dante: SMAA anti-aliasing of the presented frame");
+
+REXCVAR_DEFINE_BOOL(dante_gpu_timing, false, "Diagnostics",
+                    "renderer=dante: time the GPU per pass (scene, shadow maps, post/present) "
+                    "with timestamp queries and log it with each PERF summary");
+
+REXCVAR_DEFINE_BOOL(dante_fsr, false, "Graphics",
+                    "renderer=dante: scale the frame to the screen with AMD FSR 1 (edge-adaptive "
+                    "upsampling + sharpening) instead of bilinear filtering, when "
+                    "dante_resolution is below the screen's");
+
+REXCVAR_DEFINE_DOUBLE(dante_fsr_sharpness, 0.25, "Graphics",
+                      "renderer=dante: FSR 1 sharpening in stops (0 = sharpest, 2 = softest)")
+    .range(0.0, 2.0);
+
+REXCVAR_DEFINE_BOOL(dante_present_fifo, false, "Graphics",
+                    "renderer=dante: present in FIFO (vsync) mode instead of mailbox. For "
+                    "G-SYNC/VRR displays, or a display refresh equal to the frame rate: "
+                    "frames reach the screen evenly instead of judder on other refresh rates");
 
 REXCVAR_DEFINE_BOOL(dante_depth_float, false, "Diagnostics",
                     "renderer=dante: 32-bit float depth for every depth buffer, as on GPUs "
@@ -238,6 +257,7 @@ uint32_t FindRegisterWrite(const uint8_t* base, uint32_t start, uint32_t end, ui
 std::mutex g_mutex;
 // Host render targets and resolve targets are round(guest size * scale).
 float g_scale_x = 1.0f, g_scale_y = 1.0f;
+bool g_center_ui_vertically = false;
 // Render and resolve targets created since the last swap (replay notes).
 uint32_t g_swap_new_targets = 0;
 
@@ -285,8 +305,10 @@ RenderScale ComputeRenderScale(rex::ui::Window* window) {
     scale.display_aspect = 4.0 / 3.0;
   } else if (std::abs(aspect - 16.0 / 9.0) > 0.01) {
     rex::cvar::SetFlagByName("ultrawide_target_aspect", fmt::format("{:.4f}", aspect));
-    scale.y = std::max(1.0f, box_height(aspect) / 720.0f);
-    scale.x = std::max(1.0f, float(720.0 * scale.y * aspect) / 1280.0f);
+    // Keep both axes at native size or larger while preserving the picture aspect.
+    const double height = std::max({double(box_height(aspect)), 720.0, 1280.0 / aspect});
+    scale.y = float(height / 720.0);
+    scale.x = float(height * aspect / 1280.0);
     scale.display_aspect = aspect;
   } else {
     rex::cvar::SetFlagByName("ultrawide_target_aspect", "0");
@@ -296,6 +318,9 @@ RenderScale ComputeRenderScale(rex::ui::Window* window) {
 }
 
 std::unique_ptr<VulkanDevice> g_device;
+// Every present uses the same interval: Diligent recreates the swap chain when
+// it changes (0 = mailbox, 1 = FIFO).
+uint32_t PresentSyncInterval() { return REXCVAR_GET(dante_present_fifo) ? 1u : 0u; }
 uint64_t g_frame = 0;
 bool g_log_this_frame = false;
 // First frame of an F8 capture: every resolve output and the front buffer are
@@ -968,6 +993,7 @@ bool ParseDrawPacket(const uint8_t* base, uint32_t dev, uint32_t& initiator, uin
 // Host render targets for the bound surfaces (RT0..3 up to the first gap, depth).
 DrawTargets BoundTargets(const uint8_t* base, uint32_t dev) {
   DrawTargets t;
+  t.center_ui_vertically = g_center_ui_vertically;
   t.scale_x = g_scale_x;
   t.scale_y = g_scale_y;
   RenderTargetKey color_keys[4];
@@ -1030,6 +1056,136 @@ void WaitForPrecompile() {
   g_precompile.finished_cv.wait(lock, [] { return g_precompile.finished; });
 }
 
+// GPU time per frame by pass (dante_gpu_timing): a timestamp where the work
+// switches between shadow maps, the rest of the scene and the post/present
+// passes, read a few frames later without waiting and summed per PERF window.
+enum class GpuPass : uint8_t { kScene, kShadow, kPost, kEnd, kNone };
+struct GpuTimingSlot {
+  std::vector<dl::RefCntAutoPtr<dl::IQuery>> queries;
+  std::vector<GpuPass> passes;  // the pass that starts at each timestamp
+  std::vector<uint64_t> targets;  // and the render target set (TargetTimingKey)
+  uint32_t used = 0;
+  bool pending = false;
+};
+constexpr uint32_t kGpuTimingSlots = 4, kGpuTimingMaxMarks = 1024;
+GpuTimingSlot g_gpu_slots[kGpuTimingSlots];
+uint32_t g_gpu_slot = 0;
+GpuPass g_gpu_pass = GpuPass::kNone;
+uint64_t g_gpu_target = 0;
+bool g_gpu_timing_failed = false;
+struct GpuTimingTotals {
+  double pass_ms[3] = {};  // scene, shadow, post
+  double frame_ms = 0.0, max_frame_ms = 0.0;
+  uint32_t frames = 0, dropped = 0;
+  std::unordered_map<uint64_t, double> target_ms;
+} g_gpu_totals;
+// Readable name of each timed render target set ("1280x720 fmt6 +depth").
+std::unordered_map<uint64_t, std::string> g_gpu_target_names;
+
+uint64_t TargetTimingKey(const DrawTargets& t) {
+  uint64_t key = uint64_t(t.width) | (uint64_t(t.height) << 14) |
+                 (uint64_t(t.guest_color_format[0] & 0x3F) << 28) |
+                 (uint64_t(t.color_count) << 34) | (uint64_t(t.depth != nullptr) << 37) |
+                 (uint64_t(t.shadow_map) << 38);
+  if (!g_gpu_target_names.count(key)) {
+    g_gpu_target_names[key] =
+        t.shadow_map ? fmt::format("shadow {}x{}", t.width, t.height)
+                     : fmt::format("{}x{} fmt{} x{}{}", t.width, t.height, t.guest_color_format[0],
+                                   t.color_count, t.depth ? " +depth" : "");
+  }
+  return key;
+}
+
+bool GpuTimingEnabled() {
+  return REXCVAR_GET(dante_gpu_timing) && !g_gpu_timing_failed && g_device &&
+         g_device->RenderDevice()->GetDeviceInfo().Features.TimestampQueries;
+}
+
+void GpuMark(GpuPass pass, uint64_t target = 0) {
+  if ((pass == g_gpu_pass && target == g_gpu_target) || !GpuTimingEnabled()) return;
+  GpuTimingSlot& s = g_gpu_slots[g_gpu_slot];
+  if (s.used >= kGpuTimingMaxMarks) return;
+  if (s.queries.size() <= s.used) {
+    dl::QueryDesc desc;
+    desc.Name = "GpuTiming";
+    desc.Type = dl::QUERY_TYPE_TIMESTAMP;
+    dl::RefCntAutoPtr<dl::IQuery> query;
+    g_device->RenderDevice()->CreateQuery(desc, &query);
+    if (!query) {
+      g_gpu_timing_failed = true;
+      REXLOG_WARN("PERF gpu: timestamp queries unavailable");
+      return;
+    }
+    s.queries.push_back(std::move(query));
+    s.passes.push_back(pass);
+    s.targets.push_back(target);
+  }
+  s.passes[s.used] = pass;
+  s.targets[s.used] = target;
+  g_device->Context()->EndQuery(s.queries[s.used]);
+  ++s.used;
+  g_gpu_pass = pass;
+  g_gpu_target = target;
+}
+
+// Called after the frame is presented: closes this frame's slot and reads the
+// oldest one if the GPU has finished it.
+void GpuTimingEndFrame() {
+  if (!GpuTimingEnabled()) return;
+  g_gpu_slots[g_gpu_slot].pending = g_gpu_slots[g_gpu_slot].used >= 2;
+  g_gpu_slot = (g_gpu_slot + 1) % kGpuTimingSlots;
+  g_gpu_pass = GpuPass::kNone;
+  GpuTimingSlot& s = g_gpu_slots[g_gpu_slot];
+  if (s.pending) {
+    std::vector<uint64_t> ticks(s.used);
+    uint64_t frequency = 0;
+    bool ready = true;
+    for (uint32_t i = 0; i < s.used && ready; ++i) {
+      dl::QueryDataTimestamp data;
+      ready = s.queries[i]->GetData(&data, sizeof(data));
+      ticks[i] = data.Counter;
+      frequency = data.Frequency;
+    }
+    if (ready && frequency) {
+      const double to_ms = 1000.0 / double(frequency);
+      for (uint32_t i = 0; i + 1 < s.used; ++i) {
+        uint32_t pass = uint32_t(s.passes[i]);
+        const double ms = double(ticks[i + 1] - ticks[i]) * to_ms;
+        if (pass < 3) g_gpu_totals.pass_ms[pass] += ms;
+        if (s.targets[i]) g_gpu_totals.target_ms[s.targets[i]] += ms;
+      }
+      const double frame = double(ticks[s.used - 1] - ticks[0]) * to_ms;
+      g_gpu_totals.frame_ms += frame;
+      g_gpu_totals.max_frame_ms = std::max(g_gpu_totals.max_frame_ms, frame);
+      ++g_gpu_totals.frames;
+    } else {
+      ++g_gpu_totals.dropped;
+    }
+  }
+  s.used = 0;
+  s.pending = false;
+}
+
+std::string GpuTimingSummary() {
+  GpuTimingTotals t = g_gpu_totals;
+  g_gpu_totals = {};
+  if (!t.frames) return {};
+  const double n = double(t.frames);
+  std::vector<std::pair<double, uint64_t>> targets;
+  for (const auto& [key, ms] : t.target_ms) targets.push_back({ms, key});
+  std::sort(targets.begin(), targets.end(), std::greater<>());
+  std::string top;
+  for (size_t i = 0; i < targets.size() && i < 8; ++i) {
+    top += fmt::format("{}{} {:.2f}", i ? ", " : "", g_gpu_target_names[targets[i].second],
+                       targets[i].first / n);
+  }
+  return fmt::format(
+      "GPU {:.2f} ms/frame (max {:.2f}): scene {:.2f}, shadow maps {:.2f}, post+present {:.2f}; "
+      "{} frames timed, {} not ready; by target (ms/frame): {}",
+      t.frame_ms / n, t.max_frame_ms, t.pass_ms[0] / n, t.pass_ms[1] / n, t.pass_ms[2] / n,
+      t.frames, t.dropped, top);
+}
+
 void SubmitDraw(uint32_t dev, uint32_t initiator, uint32_t dma_base, uint32_t dma_size,
                 const InlineDraw* inline_draw, const uint8_t* base) {
   WaitForPrecompile();
@@ -1066,7 +1222,11 @@ void SubmitDraw(uint32_t dev, uint32_t initiator, uint32_t dma_base, uint32_t dm
     ++g_draws_without_shaders;
     return;
   }
-  g_draw_renderer->Draw(*g_register_file, shaders, BoundTargets(base, dev), base, g_log_this_frame,
+  DrawTargets targets = BoundTargets(base, dev);
+  if (GpuTimingEnabled()) {
+    GpuMark(targets.shadow_map ? GpuPass::kShadow : GpuPass::kScene, TargetTimingKey(targets));
+  }
+  g_draw_renderer->Draw(*g_register_file, shaders, targets, base, g_log_this_frame,
                         inline_draw ? 95u : ~0u);
 }
 
@@ -1242,6 +1402,8 @@ void PerfOnSwap(uint32_t draws, uint32_t resolves) {
       stats.pipelines_created);
   std::string threads = BusiestThreads(seconds);
   if (!threads.empty()) REXLOG_INFO("PERF threads: {}", threads);
+  std::string gpu = GpuTimingSummary();
+  if (!gpu.empty()) REXLOG_INFO("PERF gpu: {}", gpu);
   std::string hot = HotSpots();
   if (!hot.empty()) REXLOG_INFO("PERF hot:{}", hot);
   {
@@ -1330,7 +1492,7 @@ void PresentPrecompileFrame() {
     if (!lock || !g_device || !g_device->UpdateWindowSize()) return;
     g_device->BeginFrame();
     g_device->Clear(0.0f, 0.0f, 0.0f, 1.0f);
-    g_device->Present(0);
+    g_device->Present(PresentSyncInterval());
   }
   RequestOverlayFrame();
 }
@@ -1399,7 +1561,7 @@ void PresentTestPattern() {
   g_device->BeginFrame();
   g_device->Clear(0.3f + 0.3f * std::sin(phase), 0.3f + 0.3f * std::sin(phase + 2.0943951f),
                   0.3f + 0.3f * std::sin(phase + 4.1887902f), 1.0f);
-  g_device->Present(0);
+  g_device->Present(PresentSyncInterval());
 }
 
 }  // namespace
@@ -1447,6 +1609,7 @@ bool Start(rex::ui::Window* window, const std::filesystem::path& cache_dir, std:
   RenderScale scale = ComputeRenderScale(window);
   device->SetDisplayAspect(scale.display_aspect, true);
   g_device = std::move(device);
+  g_center_ui_vertically = scale.display_aspect > 4.0 / 3.0 && scale.display_aspect < 16.0 / 9.0;
   g_scale_x = scale.x;
   g_scale_y = scale.y;
   g_shadow_map_factor = float(std::clamp(REXCVAR_GET(dante_shadow_scale), 1, 4));
@@ -1923,6 +2086,7 @@ void AfterSwap(const CallArgs& a, const uint8_t* base, bool log_next_frame) {
         found ? "" : " (front buffer missing)");
     rex::cvar::SetFlagByName("dante_record_frames", std::to_string(record - 1));
   }
+  GpuMark(GpuPass::kPost);
   // Anti-alias the finished frame (3D and UI) before it is presented.
   if (found && g_smaa && REXCVAR_GET(dante_smaa)) {
     if (g_dump_this_frame) {
@@ -1989,13 +2153,17 @@ void AfterSwap(const CallArgs& a, const uint8_t* base, bool log_next_frame) {
     g_device->Context()->FinishFrame();
     return;
   }
+  // The end mark goes before Present, which submits the frame's commands.
+  GpuMark(GpuPass::kEnd);
+  g_device->SetFsr(REXCVAR_GET(dante_fsr), float(REXCVAR_GET(dante_fsr_sharpness)));
   if (debug_view) {
-    g_device->PresentTexture(debug_view, 0);
+    g_device->PresentTexture(debug_view, PresentSyncInterval());
   } else if (front_view) {
-    g_device->PresentTexture(front_view, 0);
+    g_device->PresentTexture(front_view, PresentSyncInterval());
   } else {
     PresentTestPattern();
   }
+  GpuTimingEndFrame();
   {
     std::lock_guard present_lock(g_present_mutex);
     ++g_present_count.frames;

@@ -9,6 +9,14 @@ if(NOT MSVC AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
     add_compile_options(-mssse3 -msse4.1)
 endif()
 
+# Local builds only: tune for this machine's CPU (e.g. alderlake). The guest's
+# fmadd family becomes inline FMA instead of CRT fma() calls; the exe then needs
+# that CPU. No contraction keeps separate guest multiply/add roundings exact.
+set(DANTESINFERNO_MARCH "" CACHE STRING "Host CPU for -march (empty = portable build)")
+if(DANTESINFERNO_MARCH AND NOT MSVC AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
+    add_compile_options(-march=${DANTESINFERNO_MARCH} -ffp-contract=off)
+endif()
+
 option(DANTESINFERNO_NATIVE_RENDERER "Build native DiligentCore/Vulkan renderer" ON)
 option(DANTESINFERNO_FIDELITYFX "Enable AMD FidelityFX present effects (CAS/FSR)" ON)
 # God mode / one-hit kills for recording playthroughs; never in releases
@@ -165,6 +173,46 @@ extern const size_t kGlyphIconFileCount = sizeof(kGlyphIconFiles) / sizeof(kGlyp
 }
 ")
     target_sources(dante_renderer PRIVATE "${GLYPH_ICON_SOURCE}")
+
+    # AMD FidelityFX FSR 1 GLSL headers (MIT, src/renderer/ffx), embedded for
+    # the shader compiler's #include of the upscaling pass (vulkan_device.cpp).
+    file(GLOB FFX_HEADER_FILES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/src/renderer/ffx/*.h")
+    list(SORT FFX_HEADER_FILES)
+    set(FFX_HEADER_ARRAYS "")
+    set(FFX_HEADER_TABLE "")
+    set(ffx_index 0)
+    foreach(ffx_header IN LISTS FFX_HEADER_FILES)
+        get_filename_component(ffx_name "${ffx_header}" NAME)
+        file(READ "${ffx_header}" ffx_hex HEX)
+        file(SIZE "${ffx_header}" ffx_size)
+        string(REGEX REPLACE "([0-9a-f][0-9a-f])" "0x\\1," ffx_hex "${ffx_hex}")
+        string(APPEND FFX_HEADER_ARRAYS "const unsigned char kFfx${ffx_index}[] = {${ffx_hex}};\n")
+        string(APPEND FFX_HEADER_TABLE
+            "    {\"${ffx_name}\", reinterpret_cast<const char*>(kFfx${ffx_index}), ${ffx_size}},\n")
+        math(EXPR ffx_index "${ffx_index} + 1")
+    endforeach()
+    set(FFX_HEADER_SOURCE "${CMAKE_BINARY_DIR}/generated_ffx/ffx_headers.cpp")
+    file(CONFIGURE OUTPUT "${FFX_HEADER_SOURCE}" @ONLY CONTENT
+"#include <cstddef>
+
+namespace renderer {
+
+struct FfxHeaderFile {
+  const char* name;
+  const char* data;
+  size_t size;
+};
+
+namespace {
+@FFX_HEADER_ARRAYS@}
+
+extern const FfxHeaderFile kFfxHeaderFiles[] = {
+@FFX_HEADER_TABLE@};
+extern const size_t kFfxHeaderFileCount = sizeof(kFfxHeaderFiles) / sizeof(kFfxHeaderFiles[0]);
+
+}
+")
+    target_sources(dante_renderer PRIVATE "${FFX_HEADER_SOURCE}")
 
     target_include_directories(dante_renderer PUBLIC
         "${CMAKE_CURRENT_SOURCE_DIR}/src/renderer"

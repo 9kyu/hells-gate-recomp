@@ -49,6 +49,7 @@ struct DrawTargets {
   uint32_t height = 0;
   float scale_x = 1.0f;
   float scale_y = 1.0f;
+  bool center_ui_vertically = false;  // custom aspect between SD and 16:9
   bool shadow_map = false;  // square depth-only target (ShadowMapScale)
   // Guest surface formats, for PipelineStorage.
   uint32_t guest_color_format[4] = {};
