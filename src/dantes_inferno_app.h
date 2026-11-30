@@ -67,7 +67,7 @@ REXCVAR_DEFINE_STRING(glyph_family, "auto", "UI",
 
 REXCVAR_DEFINE_DOUBLE(ultrawide_target_aspect, 0.0, "Graphics",
                       "Target aspect ratio for ultrawide (0=disabled, 1.7778=16:9, "
-                      "2.3889=21:9, 3.5556=32:9)");
+                      "2.3889=21:9, 3.5556=32:9); restart the native renderer to apply changes");
 
 REXCVAR_DEFINE_BOOL(dlc_trace, false, "Diagnostics",
                     "Trace DLC module reads, guest callers, and activation (requires restart).")
@@ -294,7 +294,7 @@ class DantesInfernoApp : public rex::ReXApp {
           });
         }
       }
-      // renderer=dante sets the aspect from a resolution wider than 16:9.
+      // The native renderer fixes the presentation and camera aspect together at startup.
       g_ultrawide_target_aspect = static_cast<float>(REXCVAR_GET(ultrawide_target_aspect));
       // Button glyphs follow the controller in use, unless glyph_family forces a set.
       auto* input = dynamic_cast<rex::input::InputSystem*>(runtime()->input_system());
@@ -355,10 +355,12 @@ class DantesInfernoApp : public rex::ReXApp {
                                         rex::chrono::Clock::set_guest_time_scalar(scalar);
                                       });
 
-    rex::cvar::RegisterChangeCallback(
-        "ultrawide_target_aspect", [](std::string_view, std::string_view new_value) {
-          g_ultrawide_target_aspect = static_cast<float>(std::stod(std::string(new_value)));
-        });
+    if (rex::cvar::Query<std::string>("renderer") != "dante") {
+      rex::cvar::RegisterChangeCallback(
+          "ultrawide_target_aspect", [](std::string_view, std::string_view new_value) {
+            g_ultrawide_target_aspect = static_cast<float>(std::stod(std::string(new_value)));
+          });
+    }
 
     rex::ui::RegisterBind("bind_exit_game", "Alt+F4", "Exit game to desktop",
                           [this] { app_context().RequestDeferredQuit(); });
@@ -468,7 +470,7 @@ class DantesInfernoApp : public rex::ReXApp {
 
     std::string dlc_path = REXCVAR_GET(dlc_source_path);
     if (dlc_path.empty()) dlc_path = "dlc";
-    std::filesystem::path root(dlc_path);
+    std::filesystem::path root(std::u8string(dlc_path.begin(), dlc_path.end()));
     if (!std::filesystem::exists(root)) {
       REXLOG_INFO("DLC folder not found ({}); running without DLC", dlc_path);
       return;

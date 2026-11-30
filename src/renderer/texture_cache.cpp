@@ -25,6 +25,8 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <charconv>
 #include <cstring>
 #include <exception>
 #include <new>
@@ -39,6 +41,21 @@ namespace {
 namespace dl = Diligent;
 namespace rg = rex::graphics;
 namespace xenos = rex::graphics::xenos;
+
+// anisotropic_override, cached: GetSampler runs per sampler per draw, and a
+// cvar query locks the registry and formats/parses the value as a string.
+int32_t AnisotropicOverride() {
+  static std::atomic<int32_t> value = [] {
+    rex::cvar::RegisterChangeCallback(
+        "anisotropic_override", [](std::string_view, std::string_view new_value) {
+          int32_t parsed = -1;
+          std::from_chars(new_value.data(), new_value.data() + new_value.size(), parsed);
+          value.store(parsed, std::memory_order_relaxed);
+        });
+    return rex::cvar::Query<int32_t>("anisotropic_override");
+  }();
+  return value.load(std::memory_order_relaxed);
+}
 
 struct HostFormat {
   dl::TEXTURE_FORMAT format;
@@ -869,7 +886,7 @@ dl::ISampler* TextureCache::GetSampler(const uint32_t fetch_dwords[6], uint32_t 
            mip_max = std::max(fetch.mip_min_level, fetch.mip_max_level);
   bool base_map = mip_filter == uint32_t(xenos::TextureFilter::kBaseMap);
   // The anisotropic_override graphics option, applied as the SDK texture cache does.
-  int32_t aniso_override = rex::cvar::Query<int32_t>("anisotropic_override");
+  int32_t aniso_override = AnisotropicOverride();
   constexpr uint32_t kLinear = uint32_t(xenos::TextureFilter::kLinear);
   if (aniso_override >= 0 && aniso_override < 6 && mip_max > mip_min && !base_map &&
       mag_filter == kLinear && min_filter == kLinear &&

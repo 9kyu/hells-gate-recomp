@@ -6060,3 +6060,16 @@ index f4e0efd..ce6ecc5 100644
        return;
      }
      file << content;
+diff --git a/src/core/threading_win.cpp b/src/core/threading_win.cpp
+index 896dfec..06b28a5 100644
+--- a/src/core/threading_win.cpp
++++ b/src/core/threading_win.cpp
+@@ -28,7 +28,3 @@ namespace rex::thread {
+ void EnableAffinityConfiguration() {
+-  HANDLE process_handle = GetCurrentProcess();
+-  DWORD_PTR process_affinity_mask;
+-  DWORD_PTR system_affinity_mask;
+-  GetProcessAffinityMask(process_handle, &process_affinity_mask, &system_affinity_mask);
+-  SetProcessAffinityMask(process_handle, system_affinity_mask);
++  // Windows already permits thread affinity within the inherited process mask.
+ }

@@ -147,10 +147,34 @@ namespace DantesInferno
             set { Set("frame_rate", DisplayOptions.NormalizeFrameRate(value)); }
         }
 
+        // Older launcher configs stored the visible multiplier in the SDK flag.
+        // Keep the UI choice separate so saving repeatedly preserves e.g. 4x vs code 4.
+        public int AnisotropicLevel
+        {
+            get
+            {
+                int legacy = Get("anisotropic_override", -1);
+                if (legacy == 3) legacy = 4;
+                if (legacy == 5) legacy = 16;
+                return Get("anisotropic_level", legacy);
+            }
+            set { Set("anisotropic_level", value); }
+        }
+
         public int AnisotropicOverride
         {
-            get { return Get("anisotropic_override", -1); }
-            set { Set("anisotropic_override", Math.Max(-1, Math.Min(16, value))); }
+            get
+            {
+                switch (AnisotropicLevel)
+                {
+                    case 1: return 1;
+                    case 2: return 2;
+                    case 4: return 3;
+                    case 8: return 4;
+                    case 16: return 5;
+                    default: return -1;
+                }
+            }
         }
 
         // Shadow map resolution relative to the frame's: 1, 2 or 4.
