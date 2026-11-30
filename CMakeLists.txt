@@ -17,6 +17,14 @@ if(DANTESINFERNO_MARCH AND NOT MSVC AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|A
     add_compile_options(-march=${DANTESINFERNO_MARCH} -ffp-contract=off)
 endif()
 
+option(DANTESINFERNO_LTO "Enable ThinLTO in Clang release builds" OFF)
+if(DANTESINFERNO_LTO AND NOT MSVC AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+    add_compile_options(-flto=thin)
+    if(NOT WIN32)
+        add_link_options(-flto=thin -fuse-ld=lld)
+    endif()
+endif()
+
 option(DANTESINFERNO_NATIVE_RENDERER "Build native DiligentCore/Vulkan renderer" ON)
 option(DANTESINFERNO_FIDELITYFX "Enable AMD FidelityFX present effects (CAS/FSR)" ON)
 # God mode / one-hit kills for recording playthroughs; never in releases

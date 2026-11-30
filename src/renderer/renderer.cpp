@@ -97,9 +97,8 @@ REXCVAR_DEFINE_BOOL(dante_gpu_timing, false, "Diagnostics",
                     "with timestamp queries and log it with each PERF summary");
 
 REXCVAR_DEFINE_BOOL(dante_fsr, false, "Graphics",
-                    "renderer=dante: scale the frame to the screen with AMD FSR 1 (edge-adaptive "
-                    "upsampling + sharpening) instead of bilinear filtering, when "
-                    "dante_resolution is below the screen's");
+                    "renderer=dante: AMD FSR 1 upscaling (EASU+RCAS) below screen size, "
+                    "1-pass RCAS sharpening at native size, and SSAA+RCAS above screen size");
 
 REXCVAR_DEFINE_DOUBLE(dante_fsr_sharpness, 0.25, "Graphics",
                       "renderer=dante: FSR 1 sharpening in stops (0 = sharpest, 2 = softest)")

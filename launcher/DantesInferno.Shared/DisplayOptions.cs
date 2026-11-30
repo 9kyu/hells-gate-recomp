@@ -316,9 +316,9 @@ namespace DantesInferno
                     ? FormatResolution(width, height)
                     : NativeResolution(display);
                 add("dante_resolution", resolution);
-                bool exclusive = config.Fullscreen && TryParseResolution(resolution, out width, out height) &&
-                    (width > display.DetectedWidth || height > display.DetectedHeight);
-                add("fullscreen_exclusive", exclusive ? resolution : null);
+                // renderer=dante renders offscreen at dante_resolution and scales/presents into
+                // the swapchain, so borderless fullscreen preserves desktop refresh rate & VRR.
+                add("fullscreen_exclusive", null);
                 add("dante_smaa", config.Smaa ? "true" : "false");
                 add("dante_shadow_scale", NormalizeShadowScale(config.ShadowScale).ToString(CultureInfo.InvariantCulture));
             }

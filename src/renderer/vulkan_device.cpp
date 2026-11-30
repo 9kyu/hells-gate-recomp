@@ -54,6 +54,7 @@ struct VulkanDevice::Impl {
 
   Diligent::IPipelineState* blit_pipeline = nullptr;
   Diligent::ISampler* blit_sampler = nullptr;
+  Diligent::RefCntAutoPtr<Diligent::IShaderResourceBinding> blit_srb;
 
   std::function<void(Diligent::ITextureView*)> before_present;
 
@@ -65,15 +66,17 @@ struct VulkanDevice::Impl {
   double logged_aspect = -1.0;
   bool logged_letterbox = false;
 
-  // FSR 1 upscaling in PresentTexture (SetFsr).
+  // FSR 1 upscaling / RCAS / SSAA in PresentTexture (SetFsr).
   bool fsr_enabled = false;
   float fsr_sharpness = 0.25f;
   bool fsr_failed = false;
-  bool fsr_logged = false;
+  bool fsr_fp16 = false;
+  uint32_t fsr_logged_in_w = 0, fsr_logged_in_h = 0;
+  uint32_t fsr_logged_out_w = 0, fsr_logged_out_h = 0;
   Diligent::RefCntAutoPtr<Diligent::IPipelineState> fsr_easu, fsr_rcas;
   Diligent::RefCntAutoPtr<Diligent::IShaderResourceBinding> fsr_easu_srb, fsr_rcas_srb;
   Diligent::RefCntAutoPtr<Diligent::IBuffer> fsr_constants;
-  Diligent::RefCntAutoPtr<Diligent::ITexture> fsr_intermediate;  // EASU output, picture size
+  Diligent::RefCntAutoPtr<Diligent::ITexture> fsr_intermediate;  // EASU / downsample output
 
   void Present(uint32_t sync_interval) {
     if (before_present) before_present(swapchain->GetCurrentBackBufferRTV());
@@ -152,6 +155,9 @@ bool VulkanDevice::Initialize(void* hwnd, uint32_t width, uint32_t height) {
   engine_ci.DynamicHeapSize = 256u << 20;
   // GPU pass timing (dante_gpu_timing); optional, unsupported devices skip it.
   engine_ci.Features.TimestampQueries = Diligent::DEVICE_FEATURE_STATE_OPTIONAL;
+  // FP16/Int16 for FSR 1 (EASU/RCAS); optional, falls back to FP32 if absent.
+  engine_ci.Features.ShaderFloat16 = Diligent::DEVICE_FEATURE_STATE_OPTIONAL;
+  engine_ci.Features.ResourceBuffer16BitAccess = Diligent::DEVICE_FEATURE_STATE_OPTIONAL;
 #ifdef NDEBUG
   engine_ci.EnableValidation = false;
 #else
@@ -393,7 +399,6 @@ bool VulkanDevice::CreateBlitPipeline() {
     pso_ci.pPS = ps;
     pso_ci.GraphicsPipeline.NumRenderTargets = 1;
     pso_ci.GraphicsPipeline.RTVFormats[0] = sc_desc.ColorBufferFormat;
-    pso_ci.GraphicsPipeline.DSVFormat = sc_desc.DepthBufferFormat;
     pso_ci.GraphicsPipeline.PrimitiveTopology = Diligent::PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
     pso_ci.GraphicsPipeline.InputLayout.NumElements = 0;
     pso_ci.GraphicsPipeline.RasterizerDesc.CullMode = Diligent::CULL_MODE_NONE;
@@ -405,7 +410,7 @@ bool VulkanDevice::CreateBlitPipeline() {
     pso_ci.PSODesc.ResourceLayout.DefaultVariableType =
         Diligent::SHADER_RESOURCE_VARIABLE_TYPE_STATIC;
     Diligent::ShaderResourceVariableDesc vars[] = {
-        {Diligent::SHADER_TYPE_PIXEL, "g_Texture", Diligent::SHADER_RESOURCE_VARIABLE_TYPE_MUTABLE},
+        {Diligent::SHADER_TYPE_PIXEL, "g_Texture", Diligent::SHADER_RESOURCE_VARIABLE_TYPE_DYNAMIC},
     };
     pso_ci.PSODesc.ResourceLayout.NumVariables = 1;
     pso_ci.PSODesc.ResourceLayout.Variables = vars;
@@ -428,6 +433,12 @@ bool VulkanDevice::CreateBlitPipeline() {
       return false;
     }
 
+    impl_->blit_pipeline->CreateShaderResourceBinding(&impl_->blit_srb, true);
+    if (!impl_->blit_srb) {
+      REXLOG_ERROR("VulkanDevice: Failed to create blit SRB");
+      return false;
+    }
+
     REXLOG_INFO("VulkanDevice: blit pipeline created (GLSL->SPIRV, cull=none)");
   }
   return true;
@@ -436,11 +447,7 @@ bool VulkanDevice::CreateBlitPipeline() {
 // AMD FSR 1 (ffx_fsr1.h): EASU scales the frame to the picture size into an
 // intermediate texture, RCAS sharpens it into the back buffer. Both shade by
 // output pixel (gl_FragCoord minus the pass's origin in g_Offset).
-static constexpr char kFsrCommon[] = R"(#version 450
-#extension GL_GOOGLE_include_directive : require
-#define FFX_GPU 1
-#define FFX_GLSL 1
-#define FFX_HALF 0
+static constexpr char kFsrCommonHeader[] = R"(
 layout(std140, binding = 0) uniform FsrConstants {
   uvec4 g_Con0;
   uvec4 g_Con1;
@@ -455,7 +462,23 @@ layout(location = 0) out vec4 out_color;
 #include "ffx_core.h"
 )";
 
-static constexpr char kFsrEasu[] = R"(
+static constexpr char kFsrCommonFp32[] = R"(#version 450
+#extension GL_GOOGLE_include_directive : require
+#define FFX_GPU 1
+#define FFX_GLSL 1
+#define FFX_HALF 0
+)";
+
+static constexpr char kFsrCommonFp16[] = R"(#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int16 : require
+#define FFX_GPU 1
+#define FFX_GLSL 1
+#define FFX_HALF 1
+)";
+
+static constexpr char kFsrEasuFp32[] = R"(
 #define FFX_FSR_EASU_FLOAT 1
 FfxFloat32x4 FsrEasuRF(FfxFloat32x2 p) { return textureGather(sampler2D(g_Input, g_Sampler), p, 0); }
 FfxFloat32x4 FsrEasuGF(FfxFloat32x2 p) { return textureGather(sampler2D(g_Input, g_Sampler), p, 1); }
@@ -469,7 +492,21 @@ void main() {
 }
 )";
 
-static constexpr char kFsrRcas[] = R"(
+static constexpr char kFsrEasuFp16[] = R"(
+#define FFX_FSR_EASU_HALF 1
+FfxFloat16x4 FsrEasuRH(FfxFloat32x2 p) { return FfxFloat16x4(textureGather(sampler2D(g_Input, g_Sampler), p, 0)); }
+FfxFloat16x4 FsrEasuGH(FfxFloat32x2 p) { return FfxFloat16x4(textureGather(sampler2D(g_Input, g_Sampler), p, 1)); }
+FfxFloat16x4 FsrEasuBH(FfxFloat32x2 p) { return FfxFloat16x4(textureGather(sampler2D(g_Input, g_Sampler), p, 2)); }
+#include "ffx_fsr1.h"
+void main() {
+  FfxUInt32x2 ip = FfxUInt32x2(ivec2(gl_FragCoord.xy) - g_Offset.xy);
+  FfxFloat16x3 color;
+  FsrEasuH(color, ip, g_Con0, g_Con1, g_Con2, g_Con3);
+  out_color = vec4(vec3(color), 1.0);
+}
+)";
+
+static constexpr char kFsrRcasFp32[] = R"(
 #define FSR_RCAS_F 1
 FfxFloat32x4 FsrRcasLoadF(FfxInt32x2 p) {
   ivec2 last = textureSize(sampler2D(g_Input, g_Sampler), 0) - 1;
@@ -485,10 +522,36 @@ void main() {
 }
 )";
 
+static constexpr char kFsrRcasFp16[] = R"(
+#define FSR_RCAS_H 1
+FfxFloat16x4 FsrRcasLoadH(FfxInt16x2 p) {
+  ivec2 last = textureSize(sampler2D(g_Input, g_Sampler), 0) - 1;
+  return FfxFloat16x4(texelFetch(sampler2D(g_Input, g_Sampler), clamp(ivec2(p), ivec2(0), last), 0));
+}
+void FsrRcasInputH(inout FfxFloat16 r, inout FfxFloat16 g, inout FfxFloat16 b) {}
+#include "ffx_fsr1.h"
+void main() {
+  FfxUInt32x2 ip = FfxUInt32x2(ivec2(gl_FragCoord.xy) - g_Offset.zw);
+  FfxFloat16 r, g, b;
+  FsrRcasH(r, g, b, ip, g_Rcas);
+  out_color = vec4(float(r), float(g), float(b), 1.0);
+}
+)";
+
 struct FsrConstantsData {
   uint32_t con[5][4];  // EASU con0..con3, RCAS
   int32_t offset[4];
 };
+
+static uint16_t FloatToHalf(float f) {
+  const uint32_t b = std::bit_cast<uint32_t>(f);
+  const uint16_t sign = uint16_t((b >> 16) & 0x8000u);
+  const int32_t exp = int32_t((b >> 23) & 0xFFu) - 127 + 15;
+  const uint32_t mant = b & 0x007FFFFFu;
+  if (exp <= 0) return sign;
+  if (exp >= 31) return uint16_t(sign | 0x7C00u);
+  return uint16_t(sign | (uint32_t(exp) << 10) | (mant >> 13));
+}
 
 void VulkanDevice::SetFsr(bool enabled, float sharpness) {
   impl_->fsr_enabled = enabled;
@@ -507,18 +570,43 @@ void main() {
 }
 )";
   FfxIncluder includer;
-  const std::string easu_source = std::string(kFsrCommon) + kFsrEasu;
-  const std::string rcas_source = std::string(kFsrCommon) + kFsrRcas;
   Diligent::RefCntAutoPtr<Diligent::IShader> vs, easu_ps, rcas_ps;
   vs.Attach(CreateShader(impl_->device, kFsrVS, Diligent::SHADER_TYPE_VERTEX, "FsrVS"));
-  easu_ps.Attach(CreateShader(impl_->device, easu_source.c_str(), Diligent::SHADER_TYPE_PIXEL,
-                              "FsrEasuPS", &includer));
-  rcas_ps.Attach(CreateShader(impl_->device, rcas_source.c_str(), Diligent::SHADER_TYPE_PIXEL,
-                              "FsrRcasPS", &includer));
-  if (!vs || !easu_ps || !rcas_ps) {
+  if (!vs) {
+    REXLOG_ERROR("VulkanDevice: FSR vertex shader failed to compile; using bilinear scaling");
+    return false;
+  }
+
+  const auto& features = impl_->device->GetDeviceInfo().Features;
+  bool use_fp16 = features.ShaderFloat16 == Diligent::DEVICE_FEATURE_STATE_ENABLED &&
+                  features.ResourceBuffer16BitAccess == Diligent::DEVICE_FEATURE_STATE_ENABLED;
+  if (use_fp16) {
+    const std::string easu_src = std::string(kFsrCommonFp16) + kFsrCommonHeader + kFsrEasuFp16;
+    const std::string rcas_src = std::string(kFsrCommonFp16) + kFsrCommonHeader + kFsrRcasFp16;
+    easu_ps.Attach(CreateShader(impl_->device, easu_src.c_str(), Diligent::SHADER_TYPE_PIXEL,
+                                "FsrEasuPS_FP16", &includer));
+    rcas_ps.Attach(CreateShader(impl_->device, rcas_src.c_str(), Diligent::SHADER_TYPE_PIXEL,
+                                "FsrRcasPS_FP16", &includer));
+    if (!easu_ps || !rcas_ps) {
+      REXLOG_WARN("VulkanDevice: FP16 FSR shaders failed to compile; falling back to FP32");
+      easu_ps.Release();
+      rcas_ps.Release();
+      use_fp16 = false;
+    }
+  }
+  if (!use_fp16) {
+    const std::string easu_src = std::string(kFsrCommonFp32) + kFsrCommonHeader + kFsrEasuFp32;
+    const std::string rcas_src = std::string(kFsrCommonFp32) + kFsrCommonHeader + kFsrRcasFp32;
+    easu_ps.Attach(CreateShader(impl_->device, easu_src.c_str(), Diligent::SHADER_TYPE_PIXEL,
+                                "FsrEasuPS", &includer));
+    rcas_ps.Attach(CreateShader(impl_->device, rcas_src.c_str(), Diligent::SHADER_TYPE_PIXEL,
+                                "FsrRcasPS", &includer));
+  }
+  if (!easu_ps || !rcas_ps) {
     REXLOG_ERROR("VulkanDevice: FSR shaders failed to compile; using bilinear scaling");
     return false;
   }
+  impl_->fsr_fp16 = use_fp16;
 
   Diligent::BufferDesc cb;
   cb.Name = "FsrConstants";
@@ -567,7 +655,7 @@ void main() {
     return false;
   }
   impl_->fsr_failed = false;
-  REXLOG_INFO("VulkanDevice: FSR 1 pipelines created");
+  REXLOG_INFO("VulkanDevice: FSR 1 pipelines created ({})", impl_->fsr_fp16 ? "FP16" : "FP32");
   return true;
 }
 
@@ -575,23 +663,40 @@ bool VulkanDevice::PresentFsr(Diligent::ITextureView* srv, uint32_t x, uint32_t 
                               uint32_t width, uint32_t height) {
   auto& d = *impl_;
   const auto& input = srv->GetTexture()->GetDesc();
-  if (!d.fsr_intermediate || d.fsr_intermediate->GetDesc().Width != width ||
-      d.fsr_intermediate->GetDesc().Height != height) {
-    d.fsr_intermediate.Release();
-    Diligent::TextureDesc desc;
-    desc.Name = "FsrEasuOutput";
-    desc.Type = Diligent::RESOURCE_DIM_TEX_2D;
-    desc.Width = width;
-    desc.Height = height;
-    desc.Format = d.swapchain->GetDesc().ColorBufferFormat;
-    desc.BindFlags = Diligent::BIND_RENDER_TARGET | Diligent::BIND_SHADER_RESOURCE;
-    d.device->CreateTexture(desc, nullptr, &d.fsr_intermediate);
-    if (!d.fsr_intermediate) return false;
+  const bool same_size = (input.Width == width && input.Height == height);
+  const bool upscale = !same_size && input.Width <= width && input.Height <= height;
+  if (!same_size) {
+    if (!d.fsr_intermediate || d.fsr_intermediate->GetDesc().Width != width ||
+        d.fsr_intermediate->GetDesc().Height != height) {
+      d.fsr_intermediate.Release();
+      Diligent::TextureDesc desc;
+      desc.Name = "FsrEasuOutput";
+      desc.Type = Diligent::RESOURCE_DIM_TEX_2D;
+      desc.Width = width;
+      desc.Height = height;
+      desc.Format = d.swapchain->GetDesc().ColorBufferFormat;
+      desc.BindFlags = Diligent::BIND_RENDER_TARGET | Diligent::BIND_SHADER_RESOURCE;
+      d.device->CreateTexture(desc, nullptr, &d.fsr_intermediate);
+      if (!d.fsr_intermediate) return false;
+    }
   }
-  if (!d.fsr_logged) {
-    d.fsr_logged = true;
-    REXLOG_INFO("VulkanDevice: FSR 1 {}x{} -> {}x{} (sharpness {:.2f} stops)", input.Width,
-                input.Height, width, height, d.fsr_sharpness);
+  if (d.fsr_logged_in_w != input.Width || d.fsr_logged_in_h != input.Height ||
+      d.fsr_logged_out_w != width || d.fsr_logged_out_h != height) {
+    d.fsr_logged_in_w = input.Width;
+    d.fsr_logged_in_h = input.Height;
+    d.fsr_logged_out_w = width;
+    d.fsr_logged_out_h = height;
+    const char* prec = d.fsr_fp16 ? "FP16" : "FP32";
+    if (same_size) {
+      REXLOG_INFO("VulkanDevice: FSR 1 RCAS ({}) {}x{} (sharpness {:.2f} stops)", prec, width,
+                  height, d.fsr_sharpness);
+    } else if (upscale) {
+      REXLOG_INFO("VulkanDevice: FSR 1 EASU+RCAS ({}) {}x{} -> {}x{} (sharpness {:.2f} stops)",
+                  prec, input.Width, input.Height, width, height, d.fsr_sharpness);
+    } else {
+      REXLOG_INFO("VulkanDevice: SSAA+RCAS ({}) {}x{} -> {}x{} (sharpness {:.2f} stops)", prec,
+                  input.Width, input.Height, width, height, d.fsr_sharpness);
+    }
   }
 
   {
@@ -601,60 +706,84 @@ bool VulkanDevice::PresentFsr(Diligent::ITextureView* srv, uint32_t x, uint32_t 
     Diligent::MapHelper<FsrConstantsData> map(d.context, d.fsr_constants, Diligent::MAP_WRITE,
                                               Diligent::MAP_FLAG_DISCARD);
     FsrConstantsData& c = *map;
-    // ffxFsrPopulateEasuConstants with the whole input texture as the viewport.
-    c.con[0][0] = bits(in_w / out_w);
-    c.con[0][1] = bits(in_h / out_h);
-    c.con[0][2] = bits(0.5f * in_w / out_w - 0.5f);
-    c.con[0][3] = bits(0.5f * in_h / out_h - 0.5f);
-    c.con[1][0] = bits(1.0f / in_w);
-    c.con[1][1] = bits(1.0f / in_h);
-    c.con[1][2] = bits(1.0f / in_w);
-    c.con[1][3] = bits(-1.0f / in_h);
-    c.con[2][0] = bits(-1.0f / in_w);
-    c.con[2][1] = bits(2.0f / in_h);
-    c.con[2][2] = bits(1.0f / in_w);
-    c.con[2][3] = bits(2.0f / in_h);
-    c.con[3][0] = bits(0.0f);
-    c.con[3][1] = bits(4.0f / in_h);
-    c.con[3][2] = c.con[3][3] = 0;
-    // FsrRcasCon (the 32-bit path reads only .x).
-    c.con[4][0] = bits(std::exp2(-d.fsr_sharpness));
-    c.con[4][1] = c.con[4][2] = c.con[4][3] = 0;
+    if (upscale) {
+      // ffxFsrPopulateEasuConstants with the whole input texture as the viewport.
+      c.con[0][0] = bits(in_w / out_w);
+      c.con[0][1] = bits(in_h / out_h);
+      c.con[0][2] = bits(0.5f * in_w / out_w - 0.5f);
+      c.con[0][3] = bits(0.5f * in_h / out_h - 0.5f);
+      c.con[1][0] = bits(1.0f / in_w);
+      c.con[1][1] = bits(1.0f / in_h);
+      c.con[1][2] = bits(1.0f / in_w);
+      c.con[1][3] = bits(-1.0f / in_h);
+      c.con[2][0] = bits(-1.0f / in_w);
+      c.con[2][1] = bits(2.0f / in_h);
+      c.con[2][2] = bits(1.0f / in_w);
+      c.con[2][3] = bits(2.0f / in_h);
+      c.con[3][0] = bits(0.0f);
+      c.con[3][1] = bits(4.0f / in_h);
+      c.con[3][2] = c.con[3][3] = 0;
+    } else {
+      for (int i = 0; i < 4; ++i)
+        c.con[i][0] = c.con[i][1] = c.con[i][2] = c.con[i][3] = 0;
+    }
+    // FsrRcasCon: .x for 32-bit, packed half2x16 in .y for 16-bit.
+    const float sharpness_lin = std::exp2(-d.fsr_sharpness);
+    const uint16_t h = FloatToHalf(sharpness_lin);
+    c.con[4][0] = bits(sharpness_lin);
+    c.con[4][1] = uint32_t(h) | (uint32_t(h) << 16);
+    c.con[4][2] = c.con[4][3] = 0;
     c.offset[0] = c.offset[1] = 0;
     c.offset[2] = int32_t(x);
     c.offset[3] = int32_t(y);
   }
 
-  // EASU: input -> intermediate (picture size).
-  auto* easu_rtv = d.fsr_intermediate->GetDefaultView(Diligent::TEXTURE_VIEW_RENDER_TARGET);
-  d.context->SetRenderTargets(1, &easu_rtv, nullptr,
-                              Diligent::RESOURCE_STATE_TRANSITION_MODE_TRANSITION);
-  Diligent::Viewport viewport;
-  viewport.Width = float(width);
-  viewport.Height = float(height);
-  Diligent::Rect scissor{0, 0, int32_t(width), int32_t(height)};
-  d.context->SetViewports(1, &viewport, width, height);
-  d.context->SetScissorRects(1, &scissor, width, height);
-  d.context->SetPipelineState(d.fsr_easu);
-  if (auto* var = d.fsr_easu_srb->GetVariableByName(Diligent::SHADER_TYPE_PIXEL, "g_Input")) {
-    var->Set(srv);
-  }
-  d.context->CommitShaderResources(d.fsr_easu_srb,
-                                   Diligent::RESOURCE_STATE_TRANSITION_MODE_TRANSITION);
   Diligent::DrawAttribs draw;
   draw.NumVertices = 3;
-  d.context->Draw(draw);
+  Diligent::ITextureView* rcas_input = srv;
+  if (!same_size) {
+    // EASU (upscale) or linear downsample (SSAA): input -> intermediate (picture size).
+    auto* easu_rtv = d.fsr_intermediate->GetDefaultView(Diligent::TEXTURE_VIEW_RENDER_TARGET);
+    d.context->SetRenderTargets(1, &easu_rtv, nullptr,
+                                Diligent::RESOURCE_STATE_TRANSITION_MODE_TRANSITION);
+    Diligent::Viewport viewport;
+    viewport.Width = float(width);
+    viewport.Height = float(height);
+    Diligent::Rect scissor{0, 0, int32_t(width), int32_t(height)};
+    d.context->SetViewports(1, &viewport, width, height);
+    d.context->SetScissorRects(1, &scissor, width, height);
+    if (upscale) {
+      d.context->SetPipelineState(d.fsr_easu);
+      if (auto* var = d.fsr_easu_srb->GetVariableByName(Diligent::SHADER_TYPE_PIXEL, "g_Input")) {
+        var->Set(srv);
+      }
+      d.context->CommitShaderResources(d.fsr_easu_srb,
+                                       Diligent::RESOURCE_STATE_TRANSITION_MODE_TRANSITION);
+    } else {
+      d.context->SetPipelineState(d.blit_pipeline);
+      if (auto* var = d.blit_srb->GetVariableByName(Diligent::SHADER_TYPE_PIXEL, "g_Texture")) {
+        var->Set(srv);
+      }
+      d.context->CommitShaderResources(d.blit_srb,
+                                       Diligent::RESOURCE_STATE_TRANSITION_MODE_TRANSITION);
+    }
+    d.context->Draw(draw);
+    rcas_input = d.fsr_intermediate->GetDefaultView(Diligent::TEXTURE_VIEW_SHADER_RESOURCE);
+  }
 
-  // RCAS: intermediate -> back buffer picture rectangle.
+  // RCAS: input (or intermediate) -> back buffer picture rectangle.
   auto* back = d.swapchain->GetCurrentBackBufferRTV();
   d.context->SetRenderTargets(1, &back, nullptr,
                               Diligent::RESOURCE_STATE_TRANSITION_MODE_TRANSITION);
-  const float black[] = {0.0f, 0.0f, 0.0f, 1.0f};
-  d.context->ClearRenderTarget(back, black, Diligent::RESOURCE_STATE_TRANSITION_MODE_TRANSITION);
+  const auto& sc_desc = d.swapchain->GetDesc();
+  if (x > 0 || y > 0 || width < sc_desc.Width || height < sc_desc.Height) {
+    const float black[] = {0.0f, 0.0f, 0.0f, 1.0f};
+    d.context->ClearRenderTarget(back, black, Diligent::RESOURCE_STATE_TRANSITION_MODE_TRANSITION);
+  }
   d.SetBlitViewport();
   d.context->SetPipelineState(d.fsr_rcas);
   if (auto* var = d.fsr_rcas_srb->GetVariableByName(Diligent::SHADER_TYPE_PIXEL, "g_Input")) {
-    var->Set(d.fsr_intermediate->GetDefaultView(Diligent::TEXTURE_VIEW_SHADER_RESOURCE));
+    var->Set(rcas_input);
   }
   d.context->CommitShaderResources(d.fsr_rcas_srb,
                                    Diligent::RESOURCE_STATE_TRANSITION_MODE_TRANSITION);
@@ -664,37 +793,33 @@ bool VulkanDevice::PresentFsr(Diligent::ITextureView* srv, uint32_t x, uint32_t 
 
 bool VulkanDevice::PresentTexture(Diligent::ITextureView* srv, uint32_t sync_interval) {
   if (!impl_->initialized || !srv) return false;
-  if (impl_->fsr_enabled && !impl_->fsr_failed) {
-    uint32_t x, y, width, height;
-    impl_->BlitRect(x, y, width, height);
-    const auto& input = srv->GetTexture()->GetDesc();
-    const bool upscale = input.Width <= width && input.Height <= height &&
-                         (input.Width < width || input.Height < height);
-    if (upscale && CreateFsrPipelines() && PresentFsr(srv, x, y, width, height)) {
-      impl_->Present(sync_interval);
-      return true;
-    }
+  uint32_t bx, by, bw, bh;
+  impl_->BlitRect(bx, by, bw, bh);
+  if (impl_->fsr_enabled && !impl_->fsr_failed && CreateFsrPipelines() &&
+      PresentFsr(srv, bx, by, bw, bh)) {
+    impl_->Present(sync_interval);
+    return true;
   }
-  Diligent::IShaderResourceBinding* srb = nullptr;
-  impl_->blit_pipeline->CreateShaderResourceBinding(&srb, true);
-  if (!srb) return false;
-  if (auto* var = srb->GetVariableByName(Diligent::SHADER_TYPE_PIXEL, "g_Texture")) {
+  if (!impl_->blit_srb) return false;
+  if (auto* var = impl_->blit_srb->GetVariableByName(Diligent::SHADER_TYPE_PIXEL, "g_Texture")) {
     var->Set(srv);
   }
   auto* rtv = impl_->swapchain->GetCurrentBackBufferRTV();
-  auto* dsv = impl_->swapchain->GetDepthBufferDSV();
-  impl_->context->SetRenderTargets(1, &rtv, dsv,
+  impl_->context->SetRenderTargets(1, &rtv, nullptr,
                                    Diligent::RESOURCE_STATE_TRANSITION_MODE_TRANSITION);
-  const float clear_color[] = {0.0f, 0.0f, 0.0f, 1.0f};
-  impl_->context->ClearRenderTarget(rtv, clear_color,
-                                    Diligent::RESOURCE_STATE_TRANSITION_MODE_TRANSITION);
+  const auto& sc_desc = impl_->swapchain->GetDesc();
+  if (bx > 0 || by > 0 || bw < sc_desc.Width || bh < sc_desc.Height) {
+    const float clear_color[] = {0.0f, 0.0f, 0.0f, 1.0f};
+    impl_->context->ClearRenderTarget(rtv, clear_color,
+                                      Diligent::RESOURCE_STATE_TRANSITION_MODE_TRANSITION);
+  }
   impl_->SetBlitViewport();
   impl_->context->SetPipelineState(impl_->blit_pipeline);
-  impl_->context->CommitShaderResources(srb, Diligent::RESOURCE_STATE_TRANSITION_MODE_TRANSITION);
+  impl_->context->CommitShaderResources(impl_->blit_srb,
+                                   Diligent::RESOURCE_STATE_TRANSITION_MODE_TRANSITION);
   Diligent::DrawAttribs da;
   da.NumVertices = 3;
   impl_->context->Draw(da);
-  srb->Release();
   impl_->Present(sync_interval);
   return true;
 }
@@ -776,6 +901,18 @@ void VulkanDevice::Shutdown() {
     impl_->context->WaitForIdle();
     impl_->context->FinishFrame();
   }
+  impl_->blit_srb.Release();
+  impl_->fsr_easu_srb.Release();
+  impl_->fsr_rcas_srb.Release();
+  impl_->fsr_easu.Release();
+  impl_->fsr_rcas.Release();
+  impl_->fsr_constants.Release();
+  impl_->fsr_intermediate.Release();
+  impl_->fsr_failed = false;
+  impl_->fsr_fp16 = false;
+  impl_->fsr_logged_in_w = impl_->fsr_logged_in_h = 0;
+  impl_->fsr_logged_out_w = impl_->fsr_logged_out_h = 0;
+
   if (impl_->blit_sampler) {
     impl_->blit_sampler->Release();
     impl_->blit_sampler = nullptr;

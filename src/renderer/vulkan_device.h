@@ -36,8 +36,8 @@ class VulkanDevice {
   void SetDisplayAspect(double aspect, bool letterbox);
 
   // Blits a shader-resource view to the swapchain (letterboxed) and presents.
-  // With FSR on and a source smaller or larger than the picture, it is scaled
-  // with AMD FSR 1 (EASU, then RCAS sharpening) instead of bilinear filtering.
+  // With FSR on: upscales with AMD FSR 1 (EASU + RCAS), sharpens native 1:1
+  // with 1-pass RCAS, or downscales (supersampling) with linear filter + RCAS.
   bool PresentTexture(Diligent::ITextureView* srv, uint32_t sync_interval = 1);
 
   // FSR 1 for PresentTexture; sharpness in stops (0 = sharpest, 2 = soft).
