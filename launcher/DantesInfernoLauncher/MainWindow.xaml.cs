@@ -29,7 +29,7 @@ namespace DantesInferno.Launcher
 
         private const string IssuesUrl = "https://github.com/florinp93/hells-gate-recomp/issues";
         // Texture filtering choices; index 0 ("Default") leaves the game's own.
-        private static readonly int[] AnisoLevels = { 0, 1, 2, 4, 8, 16 };
+        private static readonly int[] AnisoLevels = { -1, 1, 2, 3, 4, 5 };
 
         private string Lt(string key) => LauncherLocalizer.Get(_launcherLanguage, key);
         private string Lf(string key, params object[] args) => LauncherLocalizer.Get(_launcherLanguage, key, args);
@@ -178,8 +178,7 @@ namespace DantesInferno.Launcher
             FrameRateCombo.SelectedValue = DisplayOptions.FrameRateFor(_config, _displayAspect);
 
             AnisoCombo.ItemsSource = new List<string> { "Default", "1x", "2x", "4x", "8x", "16x" };
-            int aniso = _config.AnisotropicLevel < 0
-                ? 0 : Array.IndexOf(AnisoLevels, _config.AnisotropicLevel);
+            int aniso = Array.IndexOf(AnisoLevels, _config.AnisotropicOverride);
             AnisoCombo.SelectedIndex = Math.Max(aniso, 0);
 
             PopulateShadowCombo(_config.ShadowScale);
@@ -583,7 +582,7 @@ namespace DantesInferno.Launcher
                 _config.ShadowScale = shadowScale;
 
             int anisoIdx = AnisoCombo.SelectedIndex;
-            _config.AnisotropicLevel = anisoIdx <= 0 ? -1 : AnisoLevels[anisoIdx];
+            _config.AnisotropicOverride = anisoIdx <= 0 ? -1 : AnisoLevels[anisoIdx];
 
             _config.Fullscreen = FullscreenCheck.IsChecked ?? true;
 
@@ -1354,7 +1353,7 @@ namespace DantesInferno.Launcher
             _config.ShowFpsOverlay = false;
             _config.Smaa = true;
             _config.ShadowScale = DisplayOptions.DefaultShadowScale;
-            _config.AnisotropicLevel = -1;
+            _config.AnisotropicOverride = -1;
             _config.Fullscreen = true;
             _config.InputBackend = "sdl";
             PopulateControls();
