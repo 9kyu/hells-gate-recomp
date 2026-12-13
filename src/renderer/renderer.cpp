@@ -41,6 +41,10 @@
 #include <rex/logging/macros.h>
 #include <rex/ui/window.h>
 
+#if !defined(_WIN32)
+#include <SDL3/SDL.h>
+#endif
+
 #include <fmt/format.h>
 #include <xxhash.h>
 
@@ -82,7 +86,7 @@ REXCVAR_DEFINE_INT32(dante_resolution_scale, 1, "Graphics",
 
 REXCVAR_DEFINE_STRING(dante_resolution, "", "Graphics",
                       "renderer=dante: render resolution, 'WxH' (e.g. 1920x1080, 3440x1440) or "
-                      "'auto' (window size). Non-16:9 aspects above 4:3 set the game's display "
+                      "'auto' (window size). Any aspect other than 16:9 sets the game's display "
                       "aspect. Overrides dante_resolution_scale");
 
 REXCVAR_DEFINE_INT32(dante_shadow_scale, 2, "Graphics",
@@ -257,7 +261,6 @@ uint32_t FindRegisterWrite(const uint8_t* base, uint32_t start, uint32_t end, ui
 std::mutex g_mutex;
 // Host render targets and resolve targets are round(guest size * scale).
 float g_scale_x = 1.0f, g_scale_y = 1.0f;
-bool g_center_ui_vertically = false;
 // Render and resolve targets created since the last swap (replay notes).
 uint32_t g_swap_new_targets = 0;
 
@@ -303,10 +306,12 @@ RenderScale ComputeRenderScale(rex::ui::Window* window, double aspect) {
     scale.x = std::max(1.0f, scale.y * 0.75f);
     scale.display_aspect = 4.0 / 3.0;
   } else if (std::abs(aspect - 16.0 / 9.0) > 0.01) {
-    // Keep both axes at native size or larger while preserving the picture aspect.
-    const double height = std::max({double(box_height(aspect)), 720.0, 1280.0 / aspect});
-    scale.y = float(height / 720.0);
-    scale.x = float(height * aspect / 1280.0);
+    scale.y = std::max(1.0f, box_height(aspect) / 720.0f);
+    scale.x = float(720.0 * scale.y * aspect) / 1280.0f;
+    if (scale.x < 1.0f) {
+      scale.y /= scale.x;
+      scale.x = 1.0f;
+    }
     scale.display_aspect = aspect;
   } else {
     scale.x = scale.y = std::max(1.0f, box_height(16.0 / 9.0) / 720.0f);
@@ -318,6 +323,7 @@ constexpr uint32_t kGuestDisplayAspect = 0x82C9873C;
 
 rex::ui::Window* g_window = nullptr;
 RenderScale g_render_scale;
+std::atomic<bool> g_standard_definition{false};
 std::string g_scale_resolution;
 double g_scale_aspect_setting = 0.0;
 double g_requested_aspect = 0.0;
@@ -329,8 +335,7 @@ void SetStartupModeFlags(const RenderScale& scale) {
     rex::cvar::SetFlagByName("video_mode_height", "480");
   }
   rex::cvar::SetFlagByName("ultrawide_target_aspect",
-                           !scale.standard_definition &&
-                                   std::abs(scale.display_aspect - 16.0 / 9.0) > 0.01
+                           std::abs(scale.display_aspect - 16.0 / 9.0) > 0.01
                                ? fmt::format("{:.4f}", scale.display_aspect)
                                : std::string("0"));
 }
@@ -1018,7 +1023,6 @@ bool ParseDrawPacket(const uint8_t* base, uint32_t dev, uint32_t& initiator, uin
 // Host render targets for the bound surfaces (RT0..3 up to the first gap, depth).
 DrawTargets BoundTargets(const uint8_t* base, uint32_t dev) {
   DrawTargets t;
-  t.center_ui_vertically = g_center_ui_vertically;
   t.scale_x = g_scale_x;
   t.scale_y = g_scale_y;
   RenderTargetKey color_keys[4];
@@ -1595,7 +1599,20 @@ bool Start(rex::ui::Window* window, const std::filesystem::path& cache_dir, std:
   constexpr uint32_t kMinVulkanMajor = 1, kMinVulkanMinor = 1;
   std::lock_guard lock(g_mutex);
   if (g_device) return true;
+#if defined(_WIN32)
   void* hwnd = window ? window->GetNativeWindowHandle() : nullptr;
+#else
+  // The SDK reports no native handle outside Win32; VulkanDevice takes the
+  // game's only SDL window instead.
+  void* hwnd = nullptr;
+  if (window) {
+    int count = 0;
+    if (SDL_Window** windows = SDL_GetWindows(&count)) {
+      if (count > 0) hwnd = windows[0];
+      SDL_free(windows);
+    }
+  }
+#endif
   if (!hwnd) {
     REXLOG_ERROR("DanteDevice: no game window");
     error = "The game window could not be created.";
@@ -1636,11 +1653,10 @@ bool Start(rex::ui::Window* window, const std::filesystem::path& cache_dir, std:
   RenderScale scale = ComputeRenderScale(window, g_requested_aspect);
   SetStartupModeFlags(scale);
   g_render_scale = scale;
+  g_standard_definition = scale.standard_definition;
   RememberScaleInputs();
   device->SetDisplayAspect(scale.display_aspect, true);
   g_device = std::move(device);
-  g_center_ui_vertically =
-      scale.display_aspect > 4.0 / 3.0 + 0.01 && scale.display_aspect < 16.0 / 9.0 - 0.01;
   g_scale_x = scale.x;
   g_scale_y = scale.y;
   g_shadow_map_factor = float(std::clamp(REXCVAR_GET(dante_shadow_scale), 1, 4));
@@ -1678,8 +1694,11 @@ bool Start(rex::ui::Window* window, const std::filesystem::path& cache_dir, std:
                                                    g_texture_cache.get());
   g_smaa = std::make_unique<SmaaPass>(g_device.get());
   g_overlay = std::make_unique<OverlayRenderer>(g_device.get());
-  g_device->SetBeforePresent(
-      [](dl::ITextureView* back_buffer) { g_overlay->Draw(g_device->Context(), back_buffer); });
+  g_device->SetBeforePresent([](dl::ITextureView* back_buffer) {
+    g_overlay->Draw(g_device->Context(), back_buffer);
+    // Include the final downsample and RCAS passes, before the queue is submitted.
+    GpuMark(GpuPass::kEnd);
+  });
   g_button_glyphs = std::make_unique<ButtonGlyphs>(g_device->RenderDevice());
   g_mod_loader = std::make_unique<ModLoader>(g_device->RenderDevice(),
                                              rex::filesystem::GetExecutableFolder() / "mods");
@@ -1768,6 +1787,13 @@ void Stop() {
   g_last_ps = {};
   g_smaa.reset();
   g_device->SetBeforePresent(nullptr);
+  for (auto& slot : g_gpu_slots) slot = {};
+  g_gpu_slot = 0;
+  g_gpu_pass = GpuPass::kNone;
+  g_gpu_target = 0;
+  g_gpu_timing_failed = false;
+  g_gpu_totals = {};
+  g_gpu_target_names.clear();
   g_overlay.reset();
   g_draw_renderer.reset();
   g_button_glyphs.reset();
@@ -2076,8 +2102,6 @@ void UpdateRenderScale(const uint8_t* base) {
   }
   if (scale == g_render_scale) return;
   g_render_scale = scale;
-  g_center_ui_vertically =
-      scale.display_aspect > 4.0 / 3.0 + 0.01 && scale.display_aspect < 16.0 / 9.0 - 0.01;
   g_scale_x = scale.x;
   g_scale_y = scale.y;
   g_device->SetDisplayAspect(scale.display_aspect, true);
@@ -2227,8 +2251,6 @@ void AfterSwap(const CallArgs& a, const uint8_t* base, bool log_next_frame) {
     g_device->Context()->FinishFrame();
     return;
   }
-  // The end mark goes before Present, which submits the frame's commands.
-  GpuMark(GpuPass::kEnd);
   g_device->SetFsr(REXCVAR_GET(dante_fsr), float(REXCVAR_GET(dante_fsr_sharpness)));
   if (debug_view) {
     g_device->PresentTexture(debug_view, PresentSyncInterval());
@@ -2250,6 +2272,8 @@ void AfterSwap(const CallArgs& a, const uint8_t* base, bool log_next_frame) {
   }
   RequestOverlayFrame();
 }
+
+bool StandardDefinitionMode() { return g_standard_definition; }
 
 PresentCount PresentedFrames() {
   std::lock_guard lock(g_present_mutex);

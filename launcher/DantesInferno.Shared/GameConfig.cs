@@ -97,6 +97,9 @@ namespace DantesInferno
 
         private static string Unquote(string raw)
         {
+            // Options > Video writes literal TOML strings with single quotes.
+            if (raw.Length >= 2 && raw[0] == '\'' && raw[raw.Length - 1] == '\'')
+                return raw.Substring(1, raw.Length - 2);
             if (raw.Length >= 2 && raw.StartsWith("\"") && raw.EndsWith("\""))
             {
                 var inner = raw.Substring(1, raw.Length - 2);

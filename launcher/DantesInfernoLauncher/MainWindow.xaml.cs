@@ -45,10 +45,18 @@ namespace DantesInferno.Launcher
             ApplyLocalization();
             RefreshPlayStatus();
             RefreshDlcStatus();
-            if (!_autoPlay)
+            // RecompLauncher installs and updates the game itself.
+            if (Environment.GetEnvironmentVariable("RECOMPLAUNCHER") == "1")
+            {
+                CheckUpdatesButton.Visibility = Visibility.Collapsed;
+                UpdateStatusText.Text = "RecompLauncher keeps the game up to date.";
+            }
+            else if (IsUltimate)
+                UpdateStatusText.Text = "Ultimate \u00B7 RX 6700 XT \u2014 Actualizaci\u00F3n manual. La versi\u00F3n oficial sustituir\u00EDa los ajustes del motor.";
+            else if (!_autoPlay)
                 CheckForUpdatesOnStartup();
             RefreshSettingsSummary();
-            Closing += (s, e) => AutoSave();
+            Closing += (s, e) => { if (!_gameRunning) AutoSave(); };
             if (_autoPlay)
             {
                 WindowState = WindowState.Minimized;
@@ -73,6 +81,8 @@ namespace DantesInferno.Launcher
                     OfferIsoImport(gameData);
             };
         }
+
+        private bool IsUltimate => File.Exists(Path.Combine(_installDir, "ultimate.txt"));
 
         private void CheckForUpdatesOnStartup()
         {
@@ -156,7 +166,7 @@ namespace DantesInferno.Launcher
                 _displayAspect = DisplayOptions.DetectPrimaryAspect();
 
             DetectedDisplayText.Text = string.Format(CultureInfo.InvariantCulture,
-                "{0}x{1} @ {2} Hz detected ({3})",
+                "{0} \u00D7 {1}  \u00B7  {2} Hz  \u00B7  {3}",
                 _displayAspect.DetectedWidth, _displayAspect.DetectedHeight, _displayAspect.RefreshRate,
                 _displayAspect.Name);
 
@@ -186,6 +196,12 @@ namespace DantesInferno.Launcher
             FullscreenCheck.IsChecked = _config.Fullscreen;
             SmaaCheck.IsChecked = _config.Smaa;
             FpsOverlayCheck.IsChecked = _config.ShowFpsOverlay;
+            if (IsUltimate)
+            {
+                UltimateBox.Visibility = Visibility.Visible;
+                UltimateFsr.IsChecked = _config.Get("dante_fsr", true);
+                UltimateFifo.IsChecked = _config.Get("dante_present_fifo", false);
+            }
 
             ControllerFixCheck.IsChecked = _config.InputBackend.Equals("sdl", StringComparison.OrdinalIgnoreCase);
 
@@ -194,8 +210,8 @@ namespace DantesInferno.Launcher
             LoggingEnabledCheck.IsChecked = _config.DetailedLogging;
             PortableCheck.IsChecked = File.Exists(PathHelper.GetPortableMarkerPath(_installDir));
 
-            PopulateLanguageCombo();
             PopulateLauncherLanguageCombo();
+            PopulateLanguageCombo();
             PopulateKeybinds();
         }
 
@@ -279,7 +295,7 @@ namespace DantesInferno.Launcher
             DropDlcHintText.Text = Lt(LauncherLocalizer.DropDlcHint);
             SupportButton.Content = Lt(LauncherLocalizer.SupportDeveloper);
             var version = GitHubUpdater.GetLocalVersion(_installDir);
-            VersionText.Text = Lf(LauncherLocalizer.VersionLabel, version.ToString());
+            VersionText.Text = Lf(LauncherLocalizer.VersionLabel, version.ToString()) + (IsUltimate ? " \u00B7 Ultimate" : "");
 
             DlcTitleText.Text = Lt(LauncherLocalizer.DlcTitle);
             DlcDescriptionText.Text = Lt(LauncherLocalizer.DlcDescription);
@@ -331,6 +347,7 @@ namespace DantesInferno.Launcher
             LabelDisplay.Content = Lt(LauncherLocalizer.LabelDisplay);
             LabelResolution.Content = Lt(LauncherLocalizer.LabelResolution);
             LabelAspectRatio.Content = Lt(LauncherLocalizer.LabelAspectRatio);
+            FpsOverlayCheck.Content = _launcherLanguage == "es" ? "Mostrar FPS y tiempo por fotograma" : "FPS Overlay";
             LabelFrameRate.Content = Lt(LauncherLocalizer.LabelFrameRate);
             LabelTextureFiltering.Content = Lt(LauncherLocalizer.LabelTextureFiltering);
             LabelGameLanguage.Content = Lt(LauncherLocalizer.LabelGameLanguage);
@@ -402,6 +419,10 @@ namespace DantesInferno.Launcher
             if (languageItems.Count == 0)
                 languageItems.Add(new KeyValuePair<uint, string>(1, "English"));
 
+            if (_launcherLanguage == "es")
+                languageItems = languageItems.Select(i => new KeyValuePair<uint, string>(i.Key,
+                    i.Key == 5 ? "Espa\u00F1ol" : i.Key == 1 ? "Ingl\u00E9s" : i.Key == 2 ? "Japon\u00E9s" :
+                    i.Key == 4 ? "Franc\u00E9s" : i.Value)).ToList();
             LanguageCombo.ItemsSource = languageItems;
             LanguageCombo.DisplayMemberPath = "Value";
             LanguageCombo.SelectedValuePath = "Key";
@@ -578,6 +599,11 @@ namespace DantesInferno.Launcher
 
             _config.ShowFpsOverlay = FpsOverlayCheck.IsChecked ?? false;
             _config.Smaa = SmaaCheck.IsChecked ?? true;
+            if (IsUltimate)
+            {
+                _config.Set("dante_fsr", UltimateFsr.IsChecked == true);
+                _config.Set("dante_present_fifo", UltimateFifo.IsChecked == true);
+            }
             if (ShadowCombo.SelectedValue is int shadowScale)
                 _config.ShadowScale = shadowScale;
 
@@ -883,6 +909,7 @@ namespace DantesInferno.Launcher
                     _config.RenderResolution, DisplayOptions.FrameRateFor(_config, _displayAspect));
             PlayButton.IsEnabled = false;
             _gameRunning = true;
+            TabSettings.IsEnabled = TabControls.IsEnabled = false;
 
             Task.Factory.StartNew(new Action(() =>
             {
@@ -927,6 +954,14 @@ namespace DantesInferno.Launcher
                 Dispatcher.Invoke(new Action(() =>
                 {
                     _gameRunning = false;
+                    TabSettings.IsEnabled = TabControls.IsEnabled = true;
+                    // Reload in-game changes before Closing can auto-save stale values.
+                    if (started && File.Exists(PathHelper.GetGameConfigPath(_installDir)))
+                    {
+                        LoadConfiguration();
+                        PopulateControls();
+                        RefreshSettingsSummary();
+                    }
                     PlayButton.IsEnabled = true;
 
                     if (_autoPlay && started && exitCode == 0)
@@ -1205,6 +1240,7 @@ namespace DantesInferno.Launcher
             parts.Add(DisplayOptions.FrameRateFor(_config, _displayAspect) + " FPS");
             if (_config.Smaa)
                 parts.Add("SMAA");
+            if (IsUltimate) parts.Add("Sombras " + _config.ShadowScale + "\u00D7");
             if (!_config.Fullscreen)
                 parts.Add("Windowed");
             SettingsSummaryText.Text = string.Join("  \u00B7  ", parts);
@@ -1345,8 +1381,30 @@ namespace DantesInferno.Launcher
             StatusDlcDot.Fill = (Brush)FindResource(dlcNames.Count > 0 ? "SuccessBrush" : "TextMutedBrush");
         }
 
+        private void Ultimate_Click(object sender, RoutedEventArgs e)
+        {
+            ApplyUltimateProfile((sender as FrameworkElement)?.Tag as string);
+        }
+
+        private void ApplyUltimateProfile(string mode)
+        {
+            ResolutionCombo.Text = mode == "fast" ? "1920x1080" : "2560x1440";
+            ShadowCombo.SelectedValue = mode == "quality" ? 4 : 2;
+            FrameRateCombo.SelectedValue = Math.Min(120, DisplayOptions.MaxFrameRate(_displayAspect));
+            AspectCombo.SelectedValue = DisplayOptions.AspectAuto;
+            AnisoCombo.SelectedIndex = Array.IndexOf(AnisoLevels, 5);
+            SmaaCheck.IsChecked = FullscreenCheck.IsChecked = UltimateFsr.IsChecked = true;
+            _config.Set("dante_fsr_sharpness", 0.25);
+            AutoSave();
+        }
+
         private void ApplyRecommended_Click(object sender, RoutedEventArgs e)
         {
+            if (IsUltimate)
+            {
+                ApplyUltimateProfile("balanced");
+                return;
+            }
             _config.RenderResolution = DisplayOptions.NativeResolution(_displayAspect);
             _config.Aspect = DisplayOptions.AspectAuto;
             _config.FrameRate = Math.Min(DisplayOptions.DefaultFrameRate, DisplayOptions.MaxFrameRate(_displayAspect));
@@ -1417,6 +1475,14 @@ namespace DantesInferno.Launcher
             {
                 MessageBox.Show("No update has been checked yet. Click \"Check for Updates\" first.",
                     "No Update", MessageBoxButton.OK, MessageBoxImage.Information);
+                return;
+            }
+
+            if (IsUltimate)
+            {
+                MessageBox.Show("Para mantener las mejoras de Ultimate, integra la nueva versi\u00F3n en el c\u00F3digo y vuelve a compilar. Puedes probar la edici\u00F3n oficial en otra carpeta.",
+                    "Dante's Inferno \u00B7 Ultimate", MessageBoxButton.OK, MessageBoxImage.Information);
+                if (!string.IsNullOrEmpty(_pendingUpdate.HtmlUrl)) OpenUrl(_pendingUpdate.HtmlUrl);
                 return;
             }
 

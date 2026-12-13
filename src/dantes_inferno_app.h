@@ -1,5 +1,7 @@
 #pragma once
 
+#include <cstdio>
+
 #include "overlay/achievement_sound.h"
 #include "path_util.h"
 #include "overlay/achievement_ui.h"
@@ -19,6 +21,8 @@
 #include <rex/chrono/clock.h>
 #include <rex/cvar.h>
 #include <rex/filesystem.h>
+#include <rex/filesystem/devices/host_path_device.h>
+#include <rex/filesystem/vfs.h>
 #include <rex/graphics/command_processor.h>
 #include <rex/graphics/graphics_system.h>
 #include <rex/input/flags.h>
@@ -66,9 +70,13 @@ REXCVAR_DEFINE_STRING(glyph_family, "auto", "UI",
                       "Button glyphs: auto (follow the controller in use), xbox360, playstation4, "
                       "playstation5 or keyboard");
 
+REXCVAR_DEFINE_STRING(render_resolution, "", "Graphics",
+                      "Game render size WxH up to 1280x720, e.g. 960x540 (empty = 1280x720)")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+
 REXCVAR_DEFINE_DOUBLE(ultrawide_target_aspect, 0.0, "Graphics",
                       "Target aspect ratio for ultrawide (0=disabled, 1.7778=16:9, "
-                      "2.3889=21:9, 3.5556=32:9); restart the native renderer to apply changes");
+                      "2.3889=21:9, 3.5556=32:9)");
 
 REXCVAR_DEFINE_BOOL(dlc_trace, false, "Diagnostics",
                     "Trace DLC module reads, guest callers, and activation (requires restart).")
@@ -82,6 +90,25 @@ REXCVAR_DEFINE_STRING(dlc_source_path, "dlc", "Content",
                       "Folder scanned for DLC packages to auto-install on launch. "
                       "If empty or missing, the game runs without DLC.");
 
+REXCVAR_DEFINE_STRING(game, "", "Content",
+                      "Folder with your extracted Xbox 360 game files (default.xex), for "
+                      "launchers and scripts. Same as --game_data_root, and when that folder has "
+                      "no Title Update the game reads the bundled one in tu/.");
+
+namespace {
+
+// The game cannot start without TU2 next to default.xex. The release keeps a copy in tu/ for
+// this; with --game the game reads it from there and never writes into the game folder.
+std::filesystem::path BundledTitleUpdate(const std::filesystem::path& game_dir) {
+  std::error_code ec;
+  if (std::filesystem::exists(game_dir / "default.xexp", ec)) return {};
+  auto tu_dir = rex::filesystem::GetExecutableFolder() / "tu";
+  if (!std::filesystem::is_regular_file(tu_dir / "default.xexp", ec)) return {};
+  return tu_dir;
+}
+
+}  // namespace
+
 class DantesInfernoApp : public rex::ReXApp {
  public:
   using rex::ReXApp::ReXApp;
@@ -94,6 +121,15 @@ class DantesInfernoApp : public rex::ReXApp {
   void OnConfigurePaths(rex::PathConfig& paths) override {
     user_paths::Configure(paths);
     config_path_for_menu_ = paths.config_path;
+
+    std::string game_arg = REXCVAR_GET(game);
+    if (!game_arg.empty()) {
+      std::filesystem::path game_dir(std::u8string(game_arg.begin(), game_arg.end()));
+      paths.game_data_root = game_dir;
+      title_update_dir_ = BundledTitleUpdate(game_dir);
+      return;
+    }
+
     if (!paths.game_data_root.empty()) return;
 
     std::error_code config_ec;
@@ -198,6 +234,13 @@ class DantesInfernoApp : public rex::ReXApp {
 
     double target_aspect = REXCVAR_GET(ultrawide_target_aspect);
     if (target_aspect > 0.0) g_ultrawide_target_aspect = static_cast<float>(target_aspect);
+    {
+      unsigned w = 0, h = 0;
+      if (std::sscanf(REXCVAR_GET(render_resolution).c_str(), "%ux%u", &w, &h) == 2) {
+        g_render_width = w;
+        g_render_height = h;
+      }
+    }
     REXLOG_INFO("ULTRAWIDE: target_aspect={:.4f}", target_aspect);
   }
 
@@ -229,6 +272,7 @@ class DantesInfernoApp : public rex::ReXApp {
 
   void OnPreLaunchModule() override {
     uint8_t* membase = runtime()->memory()->virtual_membase();
+    g_guest_membase = membase;
 
     if (rex::memory::load_and_swap<uint32_t>(membase + 0x82879110) != 0x3C8082CEu) {
       auto msg = fmt::format(
@@ -259,9 +303,24 @@ class DantesInfernoApp : public rex::ReXApp {
     }
   }
 
+  // The SDK loads the Title Update as game:\default.xexp. game: turns into Partition1 first,
+  // and this link then sends that one file to tu/, mounted read-only.
+  void OnLoadXexImage(std::string& xex_image) override {
+    (void)xex_image;
+    if (title_update_dir_.empty()) return;
+    auto* vfs = runtime()->file_system();
+    auto device = std::make_unique<rex::filesystem::HostPathDevice>("\\Device\\TitleUpdate",
+                                                                    title_update_dir_, true);
+    if (!device->Initialize() || !vfs->RegisterDevice(std::move(device))) return;
+    vfs->RegisterSymbolicLink("\\Device\\Harddisk0\\Partition1\\default.xexp",
+                              "\\Device\\TitleUpdate\\default.xexp");
+    REXLOG_INFO("Title Update: {}", path_util::Utf8(title_update_dir_ / "default.xexp"));
+  }
+
   void OnPostSetup() override {
     session_info::Log();
-    crash_log::LogGameFiles(game_data_root());
+    crash_log::LogGameFiles(game_data_root(),
+                            title_update_dir_.empty() ? game_data_root() : title_update_dir_);
     if (auto* input = dynamic_cast<rex::input::InputSystem*>(runtime()->input_system())) {
       input->SetDeviceAssignment(std::make_unique<rex::input::SharedAssignment>());
     }
@@ -296,7 +355,7 @@ class DantesInfernoApp : public rex::ReXApp {
           });
         }
       }
-      // The native renderer fixes the presentation and camera aspect together at startup.
+      // renderer=dante sets the aspect from a resolution wider than 16:9.
       g_ultrawide_target_aspect = static_cast<float>(REXCVAR_GET(ultrawide_target_aspect));
       // Button glyphs follow the controller in use, unless glyph_family forces a set.
       auto* input = dynamic_cast<rex::input::InputSystem*>(runtime()->input_system());
@@ -357,12 +416,10 @@ class DantesInfernoApp : public rex::ReXApp {
                                         rex::chrono::Clock::set_guest_time_scalar(scalar);
                                       });
 
-    if (rex::cvar::Query<std::string>("renderer") != "dante") {
-      rex::cvar::RegisterChangeCallback(
-          "ultrawide_target_aspect", [](std::string_view, std::string_view new_value) {
-            g_ultrawide_target_aspect = static_cast<float>(std::stod(std::string(new_value)));
-          });
-    }
+    rex::cvar::RegisterChangeCallback(
+        "ultrawide_target_aspect", [](std::string_view, std::string_view new_value) {
+          g_ultrawide_target_aspect = static_cast<float>(std::stod(std::string(new_value)));
+        });
 
     rex::ui::RegisterBind("bind_exit_game", "Alt+F4", "Exit game to desktop",
                           [this] { app_context().RequestDeferredQuit(); });
@@ -385,6 +442,49 @@ class DantesInfernoApp : public rex::ReXApp {
     saved_vsync_ = rex::cvar::Query<bool>("vsync");
 
     if (REXCVAR_GET(show_fps_overlay)) CreateFpsOverlay();
+
+#if defined(__ANDROID__)
+    // Android: log the guest frame rate every 5 s (the Java side logs per-thread CPU use).
+    perf_thread_ = std::thread([this] {
+      uint32_t last = 0;
+      auto last_t = std::chrono::steady_clock::now();
+      // Polled every 2 ms so single long frames show up, not only the 5 s average.
+      uint32_t seen = 0;
+      auto seen_t = last_t;
+      double worst_ms = 0;
+      uint32_t slow = 0;
+      while (!shutting_down_.load()) {
+        auto* cp = GetCommandProcessor();
+        for (int i = 0; i < 2500 && !shutting_down_.load(); ++i) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(2));
+          if (!cp) continue;
+          uint32_t c = cp->swap_counter();
+          if (c == seen) continue;
+          auto t = std::chrono::steady_clock::now();
+          if (seen != 0) {
+            double ms = std::chrono::duration<double, std::milli>(t - seen_t).count() / (c - seen);
+            worst_ms = std::max(worst_ms, ms);
+            if (ms > 50.0) ++slow;
+          }
+          seen = c;
+          seen_t = t;
+        }
+        if (!cp) continue;
+        uint32_t now = cp->swap_counter();
+        auto t = std::chrono::steady_clock::now();
+        double secs = std::chrono::duration<double>(t - last_t).count();
+        if (last != 0 && secs > 0) {
+          REXLOG_INFO("PERF: guest {:.1f} fps ({} frames in {:.1f} s), worst frame {:.0f} ms, "
+                      "{} over 50 ms",
+                      (now - last) / secs, now - last, secs, worst_ms, slow);
+        }
+        worst_ms = 0;
+        slow = 0;
+        last = now;
+        last_t = t;
+      }
+    });
+#endif
 
     rex::ui::RegisterBind("bind_fps_overlay", "F1", "Toggle FPS overlay", [this] {
       if (fps_overlay_) {
@@ -591,6 +691,7 @@ class DantesInfernoApp : public rex::ReXApp {
 
   void OnShutdown() override {
     shutting_down_ = true;
+    if (perf_thread_.joinable()) perf_thread_.join();
     renderer::SetOverlayFrameRequest(nullptr);
     renderer::Stop();
     overlay::ShutdownAchievementSound();
@@ -657,8 +758,14 @@ class DantesInfernoApp : public rex::ReXApp {
   }
 
   rex::graphics::CommandProcessor* GetCommandProcessor() {
+#if defined(__ANDROID__)
+    // GraphicsSystem lives in the rexgpu-xenos plugin (hidden typeinfo): no RTTI.
+    auto* graphics = static_cast<rex::graphics::GraphicsSystem*>(
+        runtime() ? runtime()->graphics_system() : nullptr);
+#else
     auto* graphics = dynamic_cast<rex::graphics::GraphicsSystem*>(
         runtime() ? runtime()->graphics_system() : nullptr);
+#endif
     return graphics ? graphics->command_processor() : nullptr;
   }
 
@@ -669,6 +776,9 @@ class DantesInfernoApp : public rex::ReXApp {
   rex::RuntimeConfig* runtime_config_ = nullptr;
   std::atomic<bool> overlay_frame_pending_{false};
   std::atomic<bool> shutting_down_{false};
+  std::thread perf_thread_;
   bool saved_vsync_ = true;
   std::filesystem::path config_path_for_menu_;
+  // tu/ when --game names a folder without default.xexp (BundledTitleUpdate).
+  std::filesystem::path title_update_dir_;
 };

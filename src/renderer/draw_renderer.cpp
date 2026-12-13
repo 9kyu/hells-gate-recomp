@@ -4,6 +4,7 @@
 #include "guest_memory.h"
 #include "pipeline_storage.h"
 #include "render_stats.h"
+#include "renderer.h"
 #include "texture_cache.h"
 
 #include "Common/interface/RefCntAutoPtr.hpp"
@@ -258,9 +259,10 @@ struct DrawRenderer::Impl {
   dl::IBuffer* CreateUniform(const char* name, uint32_t size);
   // always_check: data rewritten within a frame (inline vertices in the ring).
   void Upload(const uint8_t* base, uint32_t address, uint32_t size, bool always_check = false);
-  // record: the draw's pipeline as stored, written when the pipeline is new.
+  // Capture guest registers only on a cache miss, with storage enabled.
+  template <typename RecordDraw>
   Pipeline* GetPipeline(const PipelineKey& key, const TranslatedShaders& shaders,
-                        const StoredDraw* record = nullptr);
+                        RecordDraw&& record_draw);
   // Any thread.
   dl::RefCntAutoPtr<dl::IPipelineState> CreatePso(const PipelineKey& key,
                                                   const TranslatedShaders& shaders);
@@ -410,12 +412,13 @@ void DrawRenderer::Impl::BindStatic(Pipeline& pipeline, dl::SHADER_TYPE stage) {
   }
 }
 
+template <typename RecordDraw>
 Pipeline* DrawRenderer::Impl::GetPipeline(const PipelineKey& key,
                                           const TranslatedShaders& shaders,
-                                          const StoredDraw* record) {
+                                          RecordDraw&& record_draw) {
   auto it = pipelines.find(key);
   if (it != pipelines.end()) return it->second.pso ? &it->second : nullptr;
-  if (storage && record) storage->AddPipeline(*record);
+  if (storage) record_draw(*storage);
   Pipeline& p = pipelines[key];
   p.pso = CreatePso(key, shaders);
   ++g_render_stats.pipelines_created;
@@ -941,8 +944,8 @@ bool DrawRenderer::DrawUnchecked(const rg::RegisterFile& regs, const TranslatedS
     std::memcpy(&key.depth_bias_slope, &slope, sizeof(float));
   }
   // The pipeline in guest terms, recorded the first time it is created.
-  StoredDraw record{};
-  if (m.storage) {
+  Pipeline* pipeline = m.GetPipeline(key, shaders, [&](PipelineStorage& storage) {
+    StoredDraw record{};
     StoredPipeline& p = record.pipeline;
     p.vertex_hash = shaders.vertex_hash;
     p.vertex_modification = shaders.vertex_modification;
@@ -970,8 +973,8 @@ bool DrawRenderer::DrawUnchecked(const rg::RegisterFile& regs, const TranslatedS
     g.color_count = targets.color_count;
     g.depth_format = p.key.depth_format;
     g.flags = p.flags;
-  }
-  Pipeline* pipeline = m.GetPipeline(key, shaders, m.storage ? &record : nullptr);
+    storage.AddPipeline(record);
+  });
   if (!pipeline) {
     ++m.skipped_pipeline;
     return false;
@@ -1055,8 +1058,7 @@ bool DrawRenderer::DrawUnchecked(const rg::RegisterFile& regs, const TranslatedS
       std::find(kUiVertexShaders.begin(), kUiVertexShaders.end(), vertex_ucode_hash) !=
           kUiVertexShaders.end();
   const bool ui_squeeze_x = scale_x > scale_y && ui_shader;
-  const bool ui_squeeze_y =
-      targets.center_ui_vertically && scale_x < scale_y && ui_shader;
+  const bool ui_squeeze_y = scale_x < scale_y && ui_shader && !StandardDefinitionMode();
   const float ui_center_x = 0.5f * float(host_x(targets.width));
   const float ui_factor_x = scale_y / scale_x;
   const float ui_center_y = 0.5f * float(host_y(targets.height));

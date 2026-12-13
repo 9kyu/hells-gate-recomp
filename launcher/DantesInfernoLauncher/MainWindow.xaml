@@ -383,6 +383,19 @@
                         <StackPanel Margin="32,28,32,24">
                             <TextBlock x:Name="SettingsTitleText" Style="{StaticResource PageTitle}" Text="{Binding Header, ElementName=TabSettings}" />
                             <TextBlock x:Name="SettingsAppliedNoteText" Style="{StaticResource PageSubtitle}" Text="" />
+                            <GroupBox x:Name="UltimateBox" Header="Ultimate  ·  Radeon RX 6700 XT" Visibility="Collapsed">
+                                <StackPanel>
+                                    <UniformGrid Columns="3">
+                                        <Button Content="Rendimiento  ·  1080p" Tag="fast" Click="Ultimate_Click" ToolTip="1080p nativo con RCAS y sombras 2×"/>
+                                        <Button Content="Equilibrado  ·  1440p" Tag="balanced" Click="Ultimate_Click" ToolTip="1440p con SSAA, RCAS y sombras 2×"/>
+                                        <Button Content="Calidad  ·  1440p" Tag="quality" Click="Ultimate_Click" ToolTip="1440p con SSAA, RCAS y sombras 4×"/>
+                                    </UniformGrid>
+                                    <WrapPanel Margin="6,6,0,0">
+                                        <CheckBox x:Name="UltimateFsr" Content="FSR 1 / RCAS" Margin="0,0,24,0" ToolTip="A 1440p, reduce a 1080p y aplica nitidez. A 1080p solo aplica nitidez."/>
+                                        <CheckBox x:Name="UltimateFifo" Content="Sincronizar con la pantalla (FIFO)" ToolTip="Actívalo si notas cortes horizontales. Puede aumentar la latencia."/>
+                                    </WrapPanel>
+                                </StackPanel>
+                            </GroupBox>
 
                             <Grid>
                                 <Grid.ColumnDefinitions>
