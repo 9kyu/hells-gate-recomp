@@ -1057,16 +1057,123 @@ bool DrawRenderer::DrawUnchecked(const rg::RegisterFile& regs, const TranslatedS
       REXCVAR_GET(dante_ui_16_9) &&
       std::find(kUiVertexShaders.begin(), kUiVertexShaders.end(), vertex_ucode_hash) !=
           kUiVertexShaders.end();
-  const bool ui_squeeze_x = scale_x > scale_y && ui_shader;
-  const bool ui_squeeze_y = scale_x < scale_y && ui_shader && !StandardDefinitionMode();
+  bool ui_squeeze_x = scale_x > scale_y && ui_shader;
+  bool ui_squeeze_y = scale_x < scale_y && ui_shader && !StandardDefinitionMode();
+  bool clear_ui_margins = false;
+  const bool solid_ui_cover = pipeline->textures.empty() && count <= 24;
+  const bool opaque_textured_cover =
+      !pipeline->textures.empty() && count <= 6 && key.blend[0] == 0;
+  if ((ui_squeeze_x || ui_squeeze_y) &&
+      vp.Width >= 0.95f * float(host_x(targets.width)) &&
+      vp.Height >= 0.95f * float(host_y(targets.height)) && count >= 3 &&
+      (solid_ui_cover || opaque_textured_cover) &&
+      (!indexed || index_src != nullptr)) {
+    // Untextured fullscreen fades/dimmers cover the entire aspect-extended
+    // frame without distortion; opaque textured backdrops (death/loading/menu
+    // art) keep their 16:9 shape with black outer margins (never stretched).
+    const auto& vbindings = shaders.vertex_info->vertex_bindings();
+    if (!vbindings.empty()) {
+      bool pos_is_float = false;
+      bool has_z = false;
+      for (const auto& attr : vbindings[0].attributes) {
+        if (attr.fetch_instr.attributes.offset == 0) {
+          const auto fmt = attr.fetch_instr.attributes.data_format;
+          if (fmt == xenos::VertexFormat::k_32_32_FLOAT) {
+            pos_is_float = true;
+            has_z = false;
+            break;
+          }
+          if (fmt == xenos::VertexFormat::k_32_32_32_FLOAT ||
+              fmt == xenos::VertexFormat::k_32_32_32_32_FLOAT) {
+            pos_is_float = true;
+            has_z = true;
+            break;
+          }
+        }
+      }
+      const uint32_t vb_fetch =
+          rg::XE_GPU_REG_SHADER_CONSTANT_FETCH_00_0 + vbindings[0].fetch_constant * 2;
+      const uint32_t vb_d0 = regs.values[vb_fetch];
+      const uint32_t vb_d1 = regs.values[vb_fetch + 1];
+      const uint32_t vb_bytes = ((vb_d1 >> 2) & 0xFFFFFFu) * 4u;
+      const uint32_t vb_stride = vbindings[0].stride_words * 4u;
+      const xenos::Endian vb_endian = xenos::Endian(vb_d1 & 3u);
+      const uint8_t* vb_ptr = guest::PhysicalPtr(base, vb_d0 & 0xFFFFFFFCu);
+      const uint32_t pos_bytes = has_z ? 12u : 8u;
+      if (pos_is_float && vb_ptr && vb_stride >= pos_bytes) {
+        float c[4][4];
+        std::memcpy(c, &regs.values[rg::XE_GPU_REG_SHADER_CONSTANT_000_X], sizeof(c));
+        auto read_f32 = [&](const uint8_t* ptr) {
+          uint32_t raw;
+          std::memcpy(&raw, ptr, 4);
+          raw = xenos::GpuSwap(raw, vb_endian);
+          float f;
+          std::memcpy(&f, &raw, 4);
+          return f;
+        };
+        const bool divide_w = !(sc.flags & Translator::kSysFlag_XYDividedByW);
+        float min_x = INFINITY, max_x = -INFINITY, min_y = INFINITY, max_y = -INFINITY;
+        uint32_t valid = 0;
+        const uint32_t reset_sentinel = index32 ? 0xFFFFFFFFu : 0xFFFFu;
+        for (uint32_t i = 0; i < count; ++i) {
+          int64_t vidx = 0;
+          if (indexed) {
+            uint32_t gi = guest_index(i);
+            if (reset_enabled && gi == reset_sentinel) continue;
+            vidx = int64_t(gi) + sc.vertex_base_index;
+          } else {
+            vidx = int64_t(i);
+          }
+          if (vidx < 0) continue;
+          const uint64_t off = uint64_t(vidx) * vb_stride;
+          if (off + pos_bytes > vb_bytes) continue;
+          const float vx = read_f32(vb_ptr + off);
+          const float vy = read_f32(vb_ptr + off + 4);
+          const float vz = has_z ? read_f32(vb_ptr + off + 8) : 0.0f;
+          float cx = vx * c[0][0] + vy * c[1][0] + vz * c[2][0] + c[3][0];
+          float cy = vx * c[0][1] + vy * c[1][1] + vz * c[2][1] + c[3][1];
+          const float cw = vx * c[0][3] + vy * c[1][3] + vz * c[2][3] + c[3][3];
+          if (divide_w) {
+            if (std::abs(cw) <= 1e-6f) continue;
+            cx /= cw;
+            cy /= cw;
+          }
+          const float nx = cx * viewport.ndc_scale[0] + viewport.ndc_offset[0];
+          const float ny = cy * viewport.ndc_scale[1] + viewport.ndc_offset[1];
+          if (!std::isfinite(nx) || !std::isfinite(ny)) continue;
+          min_x = std::min(min_x, nx);
+          max_x = std::max(max_x, nx);
+          min_y = std::min(min_y, ny);
+          max_y = std::max(max_y, ny);
+          ++valid;
+        }
+        if (valid >= 3 && min_x <= -0.95f && max_x >= 0.95f && min_y <= -0.95f && max_y >= 0.95f) {
+          if (solid_ui_cover) {
+            ui_squeeze_x = false;
+            ui_squeeze_y = false;
+          } else {
+            clear_ui_margins = true;
+          }
+        }
+      }
+    }
+  }
   const float ui_center_x = 0.5f * float(host_x(targets.width));
   const float ui_factor_x = scale_y / scale_x;
   const float ui_center_y = 0.5f * float(host_y(targets.height));
   const float ui_factor_y = scale_x / scale_y;
   if (ui_squeeze_x) {
+    if (clear_ui_margins && rtvs[0]) {
+      const float black[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+      m.context->ClearRenderTarget(rtvs[0], black, dl::RESOURCE_STATE_TRANSITION_MODE_TRANSITION);
+    }
     vp.TopLeftX = ui_center_x + (vp.TopLeftX - ui_center_x) * ui_factor_x;
     vp.Width *= ui_factor_x;
   } else if (ui_squeeze_y) {
+    if (clear_ui_margins && rtvs[0]) {
+      const float black[4] = {0.0f, 0.0f, 0.0f, 1.0f};
+      m.context->ClearRenderTarget(rtvs[0], black, dl::RESOURCE_STATE_TRANSITION_MODE_TRANSITION);
+    }
     vp.TopLeftY = ui_center_y + (vp.TopLeftY - ui_center_y) * ui_factor_y;
     vp.Height *= ui_factor_y;
   } else if (video_planes >= 3 && video_luma && scale_x != scale_y) {

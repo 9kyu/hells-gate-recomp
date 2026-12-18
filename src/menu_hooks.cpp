@@ -1,11 +1,13 @@
 #include "menu_hooks.h"
 
+#include "game_language.h"
 #include "guest_memory.h"
 
 #include <rex/hook.h>
 #include <rex/logging/macros.h>
 #include <rex/ppc/context.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <mutex>
@@ -20,7 +22,6 @@ constexpr uint32_t kMenuItemStateFunction = 68;
 constexpr uint32_t kMenuItemSelectObject = 96;
 constexpr uint32_t kAlwaysVisibleState = 0x82374AA8u;
 constexpr uint32_t kQuitToDesktopMarker = 0x8212719Cu;
-constexpr char kQuitToDesktopLabel[] = "Quit to Desktop";
 
 std::mutex g_quit_mutex;
 std::function<void()> g_quit_handler;
@@ -35,9 +36,10 @@ void RequestQuitToDesktop() {
   if (handler) handler();
 }
 
-void SetLabel(uint8_t* base, uint32_t item, const char* label, size_t size) {
+void SetLabel(uint8_t* base, uint32_t item, const char* label) {
   std::memset(guest::Ptr(base, item), 0, kMenuItemLabelSize);
-  std::memcpy(guest::Ptr(base, item), label, size);
+  std::memcpy(guest::Ptr(base, item), label,
+              std::min<size_t>(std::strlen(label), kMenuItemLabelSize - 1));
 }
 
 }  // namespace
@@ -67,7 +69,7 @@ REX_HOOK_RAW(sub_823D3370) {
   const uint32_t item = (stack - 512) & ~15u;
   std::memcpy(guest::Ptr(base, item), guest::Ptr(base, items + (count - 1) * kMenuItemSize),
               kMenuItemSize);
-  SetLabel(base, item, kQuitToDesktopLabel, sizeof(kQuitToDesktopLabel));
+  SetLabel(base, item, game_language::Tr(game_language::kQuitToDesktop));
   guest::Store32(base, item + kMenuItemSelectObject, kQuitToDesktopMarker);
 
   ctx.r1.u32 = item - 128;
@@ -99,7 +101,7 @@ REX_HOOK_RAW(sub_823DA5B0) {
   if (!items || !count) return;
 
   const uint32_t item = items + (count - 1) * kMenuItemSize;
-  SetLabel(base, item, kQuitToDesktopLabel, sizeof(kQuitToDesktopLabel));
+  SetLabel(base, item, game_language::Tr(game_language::kQuitToDesktop));
   guest::Store32(base, item + kMenuItemStateFunction, kAlwaysVisibleState);
   guest::Store32(base, item + kMenuItemSelectObject, kQuitToDesktopMarker);
   REXLOG_INFO("MENU: main menu entries {}, last entry is Quit to Desktop", count);

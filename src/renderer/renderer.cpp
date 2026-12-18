@@ -41,6 +41,8 @@
 #include <rex/logging/macros.h>
 #include <rex/ui/window.h>
 
+#include <SDL3/SDL_stdinc.h>
+#include <SDL3/SDL_video.h>
 #if !defined(_WIN32)
 #include <SDL3/SDL.h>
 #endif
@@ -271,6 +273,22 @@ struct RenderScale {
   bool operator==(const RenderScale&) const = default;
 };
 
+std::atomic<double> g_monitor_aspect{0.0};
+
+double QueryMonitorAspect() {
+  SDL_DisplayID display_id = 0;
+  int win_count = 0;
+  if (SDL_Window** wins = SDL_GetWindows(&win_count)) {
+    if (win_count > 0 && wins[0]) display_id = SDL_GetDisplayForWindow(wins[0]);
+    SDL_free(wins);
+  }
+  if (!display_id) display_id = SDL_GetPrimaryDisplay();
+  if (const SDL_DisplayMode* dm = display_id ? SDL_GetDesktopDisplayMode(display_id) : nullptr) {
+    if (dm->w > 0 && dm->h > 0) return double(dm->w) / double(dm->h);
+  }
+  return 0.0;
+}
+
 // Render scale from dante_resolution ('WxH' / 'auto') or dante_resolution_scale.
 // The picture aspect is ultrawide_target_aspect, or the resolution's when 0;
 // the picture fills the largest box of that aspect within the resolution.
@@ -294,7 +312,20 @@ RenderScale ComputeRenderScale(rex::ui::Window* window, double aspect) {
     REXLOG_WARN("DanteDevice: dante_resolution '{}' not understood", mode);
   }
   RenderScale scale;
-  if (aspect <= 0.0) aspect = width && height ? double(width) / height : 16.0 / 9.0;
+  if (aspect <= 0.0) {
+    const double monitor_aspect = g_monitor_aspect.load(std::memory_order_relaxed);
+    if (monitor_aspect > 0.0) {
+      aspect = monitor_aspect;
+    } else if (window && window->GetActualPhysicalWidth() > 0 &&
+               window->GetActualPhysicalHeight() > 0) {
+      aspect = double(window->GetActualPhysicalWidth()) /
+               double(window->GetActualPhysicalHeight());
+    } else if (width && height) {
+      aspect = double(width) / double(height);
+    } else {
+      aspect = 16.0 / 9.0;
+    }
+  }
   // Height of the picture's box within the resolution.
   auto box_height = [&](double box_aspect) {
     if (width && height) return float(std::min(double(height), width / box_aspect));
@@ -326,6 +357,7 @@ RenderScale g_render_scale;
 std::atomic<bool> g_standard_definition{false};
 std::string g_scale_resolution;
 double g_scale_aspect_setting = 0.0;
+double g_scale_monitor_aspect = 0.0;
 double g_requested_aspect = 0.0;
 uint32_t g_scale_window_width = 0, g_scale_window_height = 0;
 
@@ -334,15 +366,18 @@ void SetStartupModeFlags(const RenderScale& scale) {
     rex::cvar::SetFlagByName("video_mode_width", "640");
     rex::cvar::SetFlagByName("video_mode_height", "480");
   }
-  rex::cvar::SetFlagByName("ultrawide_target_aspect",
-                           std::abs(scale.display_aspect - 16.0 / 9.0) > 0.01
-                               ? fmt::format("{:.4f}", scale.display_aspect)
-                               : std::string("0"));
+  if (std::abs(scale.display_aspect - 16.0 / 9.0) > 0.01) {
+    rex::cvar::SetFlagByName("ultrawide_target_aspect",
+                             fmt::format("{:.4f}", scale.display_aspect));
+  } else if (g_requested_aspect <= 0.0) {
+    rex::cvar::SetFlagByName("ultrawide_target_aspect", "0");
+  }
 }
 
 void RememberScaleInputs() {
   g_scale_resolution = REXCVAR_GET(dante_resolution);
   g_scale_aspect_setting = rex::cvar::Query<double>("ultrawide_target_aspect");
+  g_scale_monitor_aspect = g_monitor_aspect.load(std::memory_order_relaxed);
   g_scale_window_width = g_window ? g_window->GetActualPhysicalWidth() : 0;
   g_scale_window_height = g_window ? g_window->GetActualPhysicalHeight() : 0;
 }
@@ -1649,6 +1684,7 @@ bool Start(rex::ui::Window* window, const std::filesystem::path& cache_dir, std:
     return false;
   }
   g_window = window;
+  RefreshMonitorAspect();
   g_requested_aspect = rex::cvar::Query<double>("ultrawide_target_aspect");
   RenderScale scale = ComputeRenderScale(window, g_requested_aspect);
   SetStartupModeFlags(scale);
@@ -2081,6 +2117,10 @@ void SetButtonGlyphBindingsSource(std::function<KeyBindings()> source) {
   g_glyph_bindings_source = std::move(source);
 }
 
+void RefreshMonitorAspect() {
+  g_monitor_aspect.store(QueryMonitorAspect(), std::memory_order_relaxed);
+}
+
 // Swap(pFrontBuffer, ...): present the native texture resolved to the front buffer.
 void UpdateRenderScale(const uint8_t* base) {
   double aspect_setting = rex::cvar::Query<double>("ultrawide_target_aspect");
@@ -2089,8 +2129,11 @@ void UpdateRenderScale(const uint8_t* base) {
       auto_resolution && g_window &&
       (g_window->GetActualPhysicalWidth() != g_scale_window_width ||
        g_window->GetActualPhysicalHeight() != g_scale_window_height);
+  const bool monitor_changed =
+      g_requested_aspect <= 0.0 &&
+      std::abs(g_monitor_aspect.load(std::memory_order_relaxed) - g_scale_monitor_aspect) > 0.001;
   if (REXCVAR_GET(dante_resolution) == g_scale_resolution &&
-      aspect_setting == g_scale_aspect_setting && !window_changed) {
+      aspect_setting == g_scale_aspect_setting && !window_changed && !monitor_changed) {
     return;
   }
   if (aspect_setting != g_scale_aspect_setting) g_requested_aspect = aspect_setting;

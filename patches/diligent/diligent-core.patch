@@ -1,11 +1,11 @@
 diff --git a/CMakeLists.txt b/CMakeLists.txt
-index c5c74dc..f18bcc6 100644
+index 826353c..44689c4 100644
 --- a/CMakeLists.txt
 +++ b/CMakeLists.txt
-@@ -461,10 +461,6 @@ if(MSVC)
-     if(NOT DILIGENT_SANITIZER)
-         list(APPEND DEFAULT_DILIGENT_MSVC_RELEASE_COMPILE_OPTIONS /GL)
+@@ -459,10 +459,6 @@ if(MSVC)
      endif()
+ 
+     set(DEFAULT_DILIGENT_MSVC_RELEASE_COMPILE_OPTIONS "")
 -    if("${TARGET_CPU}" STREQUAL "x86_64")
 -        # Enable AVX2
 -        list(APPEND DEFAULT_DILIGENT_MSVC_RELEASE_COMPILE_OPTIONS /arch:AVX2)
@@ -13,7 +13,7 @@ index c5c74dc..f18bcc6 100644
      set(DILIGENT_MSVC_RELEASE_COMPILE_OPTIONS "${DEFAULT_DILIGENT_MSVC_RELEASE_COMPILE_OPTIONS}" CACHE STRING "Additional MSVC compile options for release configurations")
      if (DILIGENT_MSVC_RELEASE_COMPILE_OPTIONS)
          message("Additional MSVC compile options for release configurations: " ${DILIGENT_MSVC_RELEASE_COMPILE_OPTIONS})
-@@ -524,10 +520,6 @@ if (CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+@@ -522,10 +518,6 @@ if (CMAKE_CXX_COMPILER_ID MATCHES "Clang")
          message("Additional Clang compile options for debug configuration: " ${DILIGENT_CLANG_DEBUG_COMPILE_OPTIONS})
      endif()
  
@@ -37,11 +37,30 @@ index 3e7ae1b..98a518f 100644
      bool     m_ImageAcquired   = false;
      Uint32   m_FrameIndex      = 1;
  };
+diff --git a/Graphics/GraphicsEngineVulkan/src/SwapChainVkImpl.cpp b/Graphics/GraphicsEngineVulkan/src/SwapChainVkImpl.cpp
+index 661db63..89099a2 100644
+--- a/Graphics/GraphicsEngineVulkan/src/SwapChainVkImpl.cpp
++++ b/Graphics/GraphicsEngineVulkan/src/SwapChainVkImpl.cpp
+@@ -352,11 +352,10 @@ void SwapChainVkImpl::CreateVulkanSwapChain()
+         std::vector<VkPresentModeKHR> PreferredPresentModes;
+         if (m_VSyncEnabled)
+         {
+-            // FIFO relaxed waits for the next VSync, but if the frame is late,
+-            // it still shows it even if VSync has already passed, which may
+-            // result in tearing.
+-            PreferredPresentModes.push_back(VK_PRESENT_MODE_FIFO_RELAXED_KHR);
++            // Prefer strict FIFO over FIFO_RELAXED so G-SYNC/VRR paces late frames
++            // cleanly instead of tearing when a frame misses VBlank.
+             PreferredPresentModes.push_back(VK_PRESENT_MODE_FIFO_KHR);
++            PreferredPresentModes.push_back(VK_PRESENT_MODE_FIFO_RELAXED_KHR);
+         }
+         else
+         {
 diff --git a/Graphics/GraphicsEngineVulkan/src/VulkanTypeConversions.cpp b/Graphics/GraphicsEngineVulkan/src/VulkanTypeConversions.cpp
-index dcab4e9..781fef2 100644
+index 81f9356..1a01885 100644
 --- a/Graphics/GraphicsEngineVulkan/src/VulkanTypeConversions.cpp
 +++ b/Graphics/GraphicsEngineVulkan/src/VulkanTypeConversions.cpp
-@@ -135,9 +135,9 @@ public:
+@@ -137,9 +137,9 @@ public:
  
          // http://www.g-truc.net/post-0335.html
          // http://renderingpipeline.com/2012/07/texture-compression/
@@ -54,7 +73,7 @@ index dcab4e9..781fef2 100644
          m_FmtToVkFmtMap[TEX_FORMAT_BC2_TYPELESS]   = VK_FORMAT_BC2_UNORM_BLOCK;
          m_FmtToVkFmtMap[TEX_FORMAT_BC2_UNORM]      = VK_FORMAT_BC2_UNORM_BLOCK;
          m_FmtToVkFmtMap[TEX_FORMAT_BC2_UNORM_SRGB] = VK_FORMAT_BC2_SRGB_BLOCK;
-@@ -352,8 +352,8 @@ public:
+@@ -354,8 +354,8 @@ public:
  
          m_VkFmtToTexFmtMap[VK_FORMAT_BC1_RGB_UNORM_BLOCK]       = TEX_FORMAT_BC1_UNORM;
          m_VkFmtToTexFmtMap[VK_FORMAT_BC1_RGB_SRGB_BLOCK]        = TEX_FORMAT_BC1_UNORM_SRGB;

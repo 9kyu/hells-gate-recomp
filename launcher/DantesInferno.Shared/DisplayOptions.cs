@@ -39,21 +39,8 @@ namespace DantesInferno
 
         public static readonly List<AspectOption> AspectOptions = new List<AspectOption>
         {
-            new AspectOption { Label = "Auto (match resolution)", Key = AspectAuto, Value = 0 },
-            new AspectOption { Label = "4:3", Key = "4:3", Value = 4.0 / 3.0 },
-            new AspectOption { Label = "16:10", Key = "16:10", Value = 1.6 },
-            new AspectOption { Label = "16:9", Key = "16:9", Value = 16.0 / 9.0 },
-            new AspectOption { Label = "21:9", Key = "21:9", Value = 64.0 / 27.0 },
-            new AspectOption { Label = "32:9", Key = "32:9", Value = 32.0 / 9.0 },
-        };
-
-        private static readonly int[,] CommonResolutions =
-        {
-            { 1280, 720 }, { 1600, 900 }, { 1920, 1080 }, { 2560, 1440 }, { 3840, 2160 },
-            { 1440, 1080 }, { 1600, 1200 }, { 1920, 1440 },
-            { 1920, 1200 }, { 2560, 1600 },
-            { 2560, 1080 }, { 3440, 1440 }, { 5120, 2160 },
-            { 3840, 1080 }, { 5120, 1440 },
+            new AspectOption { Label = "Auto (monitor)", Key = AspectAuto, Value = 0 },
+            new AspectOption { Label = "Original (16:9)", Key = "16:9", Value = 16.0 / 9.0 },
         };
 
         [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
@@ -192,14 +179,48 @@ namespace DantesInferno
                    width <= MaxResolution && height <= MaxResolution;
         }
 
-        // The display's own resolution first, then common ones.
+        // Real hardware modes matching the display's native aspect ratio, native first.
         public static List<string> BuildResolutionOptions(DisplayAspect display)
         {
-            var options = new List<string>();
-            options.Add(NativeResolution(display));
-            for (int i = 0; i < CommonResolutions.GetLength(0); i++)
+            if (display == null)
+                display = DetectPrimaryAspect();
+
+            double nativeAspect = (double)display.DetectedWidth / display.DetectedHeight;
+            var unique = new HashSet<KeyValuePair<int, int>>();
+            unique.Add(new KeyValuePair<int, int>(display.DetectedWidth, display.DetectedHeight));
+
+            try
             {
-                string r = FormatResolution(CommonResolutions[i, 0], CommonResolutions[i, 1]);
+                var mode = new DEVMODE();
+                mode.dmSize = (short)Marshal.SizeOf(typeof(DEVMODE));
+                int index = 0;
+                while (EnumDisplaySettings(null, index, ref mode))
+                {
+                    int w = mode.dmPelsWidth;
+                    int h = mode.dmPelsHeight;
+                    if (w >= 1280 && h >= 720 && Math.Abs((double)w / h - nativeAspect) < 0.025)
+                        unique.Add(new KeyValuePair<int, int>(w, h));
+                    index++;
+                }
+            }
+            catch
+            {
+                // Fall back to the detected native resolution only.
+            }
+
+            var sorted = new List<KeyValuePair<int, int>>(unique);
+            sorted.Sort((a, b) =>
+            {
+                long pa = (long)a.Key * a.Value;
+                long pb = (long)b.Key * b.Value;
+                int cmp = pb.CompareTo(pa);
+                return cmp != 0 ? cmp : b.Key.CompareTo(a.Key);
+            });
+
+            var options = new List<string> { NativeResolution(display) };
+            foreach (var size in sorted)
+            {
+                string r = FormatResolution(size.Key, size.Value);
                 if (!options.Contains(r))
                     options.Add(r);
             }
@@ -324,7 +345,7 @@ namespace DantesInferno
             }
 
             string aspect = NormalizeAspect(config.Aspect);
-            string target = null;
+            string target = "0";
             foreach (var option in AspectOptions)
             {
                 if (option.Key == aspect && option.Value > 0)

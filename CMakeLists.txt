@@ -19,10 +19,8 @@ endif()
 
 option(DANTESINFERNO_LTO "Enable ThinLTO in Clang release builds" OFF)
 if(DANTESINFERNO_LTO AND NOT MSVC AND CMAKE_CXX_COMPILER_ID MATCHES "Clang")
-    add_compile_options(-flto=thin)
-    if(NOT WIN32)
-        add_link_options(-flto=thin -fuse-ld=lld)
-    endif()
+    add_compile_options($<$<COMPILE_LANGUAGE:C,CXX>:-flto=thin>)
+    add_link_options(-flto=thin -fuse-ld=lld)
 endif()
 
 option(DANTESINFERNO_NATIVE_RENDERER "Build native DiligentCore/Vulkan renderer" ON)
@@ -64,9 +62,9 @@ set(DANTESINFERNO_SOURCES
     src/memory_hooks.cpp
     src/menu_hooks.cpp
     src/movie_hooks.cpp
-    src/video_menu.cpp
     src/timer_resolution.cpp
     src/user_paths.cpp
+    src/video_menu.cpp
     src/overlay/achievement_sound.cpp
     src/overlay/achievement_ui.cpp
     src/overlay/fps_overlay.cpp

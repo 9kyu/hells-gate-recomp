@@ -176,7 +176,22 @@ namespace DantesInferno.Launcher
                 ? DisplayOptions.FormatResolution(width, height)
                 : DisplayOptions.NativeResolution(_displayAspect);
 
-            AspectCombo.ItemsSource = DisplayOptions.AspectOptions;
+            var aspectOptions = new List<AspectOption>
+            {
+                new AspectOption
+                {
+                    Label = "Auto (" + _displayAspect.Name + ")",
+                    Key = DisplayOptions.AspectAuto,
+                    Value = 0,
+                },
+                new AspectOption
+                {
+                    Label = "Original (16:9)",
+                    Key = "16:9",
+                    Value = 16.0 / 9.0,
+                },
+            };
+            AspectCombo.ItemsSource = aspectOptions;
             AspectCombo.DisplayMemberPath = "Label";
             AspectCombo.SelectedValuePath = "Key";
             AspectCombo.SelectedValue = _config.Aspect;

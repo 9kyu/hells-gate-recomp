@@ -38,11 +38,16 @@
 #include <rex/system/xam/content_manager.h>
 #include <rex/ui/imgui_dialog.h>
 #include <rex/ui/keybinds.h>
+#include <SDL3/SDL_stdinc.h>
+#include <SDL3/SDL_video.h>
 #include <toml++/toml.hpp>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <cstring>
 #include <filesystem>
@@ -50,6 +55,7 @@
 #include <set>
 #include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 REXCVAR_DEFINE_DOUBLE(time_scalar, 1.0, "Gameplay",
@@ -162,6 +168,9 @@ class DantesInfernoApp : public rex::ReXApp {
   }
 
   void OnConfigureFonts(ImFontAtlas* atlas) override { overlay::LoadFonts(atlas, window()); }
+
+  void OnWindowPixelSizeChanged(uint32_t, uint32_t) override { renderer::RefreshMonitorAspect(); }
+  void OnDpiScaleChanged(float) override { renderer::RefreshMonitorAspect(); }
 
   std::unique_ptr<rex::ui::ImGuiDialog> CreateAchievementsOverlay() override {
     if (!runtime() || !runtime()->kernel_state() || !imgui_drawer()) return nullptr;
@@ -423,21 +432,16 @@ class DantesInfernoApp : public rex::ReXApp {
 
     rex::ui::RegisterBind("bind_exit_game", "Alt+F4", "Exit game to desktop",
                           [this] { app_context().RequestDeferredQuit(); });
-    video_menu::Configure(
-        config_path_for_menu_,
-        {[this](std::function<void()> fn) { app_context().CallInUIThread(std::move(fn)); },
-         [this](bool on) {
-           if (on && !fps_overlay_) {
-             CreateFpsOverlay();
-           } else if (!on) {
-             fps_overlay_.reset();
-           }
-         }});
     menu_hooks::SetQuitToDesktopHandler([this] {
       app_context().CallInUIThread([this] {
         if (window()) window()->RequestClose();
       });
     });
+
+    video_menu::Configure(
+        config_path_for_menu_, QueryMonitorInfo(),
+        {[this](std::function<void()> fn) { app_context().CallInUIThread(std::move(fn)); },
+         [this](bool on) { SetFpsOverlay(on); }});
 
     saved_vsync_ = rex::cvar::Query<bool>("vsync");
 
@@ -487,11 +491,8 @@ class DantesInfernoApp : public rex::ReXApp {
 #endif
 
     rex::ui::RegisterBind("bind_fps_overlay", "F1", "Toggle FPS overlay", [this] {
-      if (fps_overlay_) {
-        fps_overlay_.reset();
-      } else {
-        CreateFpsOverlay();
-      }
+      SetFpsOverlay(!fps_overlay_);
+      video_menu::SyncLiveState();
     });
 
     rex::ui::RegisterBind("bind_dante_smaa", "End", "renderer=dante: toggle SMAA", [] {
@@ -691,6 +692,7 @@ class DantesInfernoApp : public rex::ReXApp {
 
   void OnShutdown() override {
     shutting_down_ = true;
+    video_menu::Configure({}, {}, {});
     if (perf_thread_.joinable()) perf_thread_.join();
     renderer::SetOverlayFrameRequest(nullptr);
     renderer::Stop();
@@ -769,16 +771,82 @@ class DantesInfernoApp : public rex::ReXApp {
     return graphics ? graphics->command_processor() : nullptr;
   }
 
+  video_menu::MonitorInfo QueryMonitorInfo() const {
+    video_menu::MonitorInfo info;
+    SDL_DisplayID display_id = 0;
+    int win_count = 0;
+    if (SDL_Window** wins = SDL_GetWindows(&win_count)) {
+      if (win_count > 0 && wins[0]) display_id = SDL_GetDisplayForWindow(wins[0]);
+      SDL_free(wins);
+    }
+    if (!display_id) display_id = SDL_GetPrimaryDisplay();
+    if (const SDL_DisplayMode* dm = display_id ? SDL_GetDesktopDisplayMode(display_id) : nullptr) {
+      if (dm->w > 0 && dm->h > 0) {
+        info.native_width = dm->w;
+        info.native_height = dm->h;
+      }
+      if (dm->refresh_rate > 1.0f) {
+        info.max_refresh = std::max(info.max_refresh, int(std::lround(dm->refresh_rate)));
+      }
+    }
+    const double native_aspect = double(info.native_width) / double(info.native_height);
+    auto is_clean_mode = [native_aspect](int w, int h) {
+      if (w < 1280 || h < 720) return false;
+      const double ratio = double(w) / double(h);
+      return std::abs(ratio - native_aspect) < 0.025;
+    };
+    std::set<std::pair<int, int>> unique_sizes;
+    unique_sizes.emplace(info.native_width, info.native_height);
+    int mode_count = 0;
+    if (SDL_DisplayMode** modes =
+            display_id ? SDL_GetFullscreenDisplayModes(display_id, &mode_count) : nullptr) {
+      for (int i = 0; i < mode_count; ++i) {
+        const SDL_DisplayMode* m = modes[i];
+        if (!m) continue;
+        if (m->refresh_rate > 1.0f) {
+          info.max_refresh = std::max(info.max_refresh, int(std::lround(m->refresh_rate)));
+        }
+        if (is_clean_mode(m->w, m->h)) {
+          unique_sizes.emplace(m->w, m->h);
+        }
+      }
+      SDL_free(modes);
+    }
+    info.resolutions.assign(unique_sizes.begin(), unique_sizes.end());
+    std::sort(info.resolutions.begin(), info.resolutions.end(), [](const auto& a, const auto& b) {
+      const int64_t pa = int64_t(a.first) * a.second;
+      const int64_t pb = int64_t(b.first) * b.second;
+      if (pa != pb) return pa > pb;
+      return a.first > b.first;
+    });
+    auto native_it = std::find(info.resolutions.begin(), info.resolutions.end(),
+                               std::make_pair(info.native_width, info.native_height));
+    if (native_it != info.resolutions.end() && native_it != info.resolutions.begin()) {
+      std::rotate(info.resolutions.begin(), native_it, native_it + 1);
+    }
+    return info;
+  }
+
+  void SetFpsOverlay(bool enabled) {
+    rex::cvar::SetFlagByName("show_fps_overlay", enabled ? "true" : "false");
+    if (enabled) {
+      if (!fps_overlay_) CreateFpsOverlay();
+    } else {
+      fps_overlay_.reset();
+    }
+    DrawOverlayFrame();
+  }
+
   std::unique_ptr<overlay::FpsOverlay> fps_overlay_;
   std::unique_ptr<overlay::ShaderProgress> shader_progress_;
   std::unique_ptr<renderer::OverlayDrawer> overlay_drawer_;
   overlay::AchievementToast* achievement_toast_ = nullptr;
   rex::RuntimeConfig* runtime_config_ = nullptr;
+  std::filesystem::path config_path_for_menu_;
   std::atomic<bool> overlay_frame_pending_{false};
   std::atomic<bool> shutting_down_{false};
   std::thread perf_thread_;
   bool saved_vsync_ = true;
-  std::filesystem::path config_path_for_menu_;
   // tu/ when --game names a folder without default.xexp (BundledTitleUpdate).
   std::filesystem::path title_update_dir_;
 };
