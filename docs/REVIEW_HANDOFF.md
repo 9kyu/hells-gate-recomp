@@ -5,6 +5,50 @@ bugs, vulnerabilidades, efectos secundarios y mejoras. No hay que reescribir nad
 funcione. Lee antes `docs/FORK_CHANGES.md`, que resume qué añade el fork sobre
 upstream.
 
+## Alcance y objetivo de esta ronda
+
+- **Alcance: solo Windows y solo este equipo.** Linux, Android, macOS, ARM y el
+  launcher Qt quedan fuera; no se revisan ni se proponen cambios para ellos.
+- **Equipo:**
+  - Portátil Lenovo Legion: i7-12700H (6P + 8E, 20 hilos), RTX 3070 Laptop GPU,
+    32 GB de RAM, Windows 11 build 26300.
+  - Panel de 2560x1600 a 165 Hz (16:10).
+  - Vulkan 1.4 con el driver de NVIDIA.
+  - Se arranca con `Jugar_P-Cores.bat` (afinidad `FFF`, solo P-cores, y prioridad
+    alta).
+  - Puede ir con batería: medir siempre enchufado, en modo Rendimiento.
+- **Objetivo:**
+  - **La máxima fidelidad gráfica** que aguante el equipo.
+  - **La mínima latencia entrada→imagen.**
+  - **Un frame pacing perfectamente estable:** que el juego responda al instante y
+    sin tirones.
+  - Sin romper el aspecto ni el comportamiento del juego original.
+- **Configuración actual** (`dantes_inferno.toml` + argumentos del Launcher):
+
+  | Ajuste | Valor |
+  |---|---|
+  | `renderer` | `dante` (Vulkan nativo) |
+  | `dante_resolution` | `2560x1600` (100 %) |
+  | `video_mode_refresh_rate` | `120` |
+  | `vsync` | `true` |
+  | `dante_present_fifo` | `true` |
+  | `dante_fsr` | `true` (nitidez 0.25) |
+  | `dante_smaa` | `true` |
+  | `dante_shadow_scale` | `4` |
+  | `anisotropic_override` | `5` (16x) |
+  | Modo de pantalla | sin bordes a resolución nativa, sin `fullscreen_exclusive` |
+
+- **Datos de rendimiento** (`logs/dantes_inferno_029.log`):
+  - Media de 102–105 fps con objetivo 120.
+  - 1 % low de unos 10 fps y peor frame de 134–586 ms.
+  - Entre 24 y 43 frames de más de 50 ms cada 30 s.
+  - **Ojo:** esa ventana incluye pruebas de cambio de resolución interna, que
+    recrean los render targets. Hace falta una medición limpia antes de concluir
+    nada.
+- **Hecho clave sin verificar:** 120 fps en un panel de 165 Hz solo va fluido con
+  VRR (G-SYNC) activo. Con FIFO y sin VRR hay judder, porque 165/120 no es
+  entero. El juego ritma su lógica a múltiplos de 60 (ver `docs/frame_rate.md`).
+
 ## Contexto y reglas del usuario
 
 - **Repositorio:** `C:\dev\hells-gate-recomp`, rama `local/alderlake-laptop`. Remoto
@@ -143,10 +187,8 @@ upstream.
   - **Consulta del monitor.** El menú ya consulta el monitor tarde, cuando la ventana
     existe. `QueryMonitorAspect` del renderer se llama al crear el dispositivo y al
     cambiar el tamaño o los DPI. Revisar varios monitores igualmente.
-  - **Rama SDL sin compilar.** La rama no-Win32 usa SDL y no se ha compilado. El
-    build de Linux puede romperse.
-- **No cubierto:** el launcher Qt de Linux (`launcher-linux`) y el de Android no
-  tienen los dos sliders.
+- **Fuera de alcance:** los launchers de Linux (Qt) y Android y la rama no-Win32 de
+  `display_modes.cpp` no se han tocado ni compilado.
 
 ## Cómo verificar
 
