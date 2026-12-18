@@ -12,6 +12,7 @@
 #include "renderer/renderer_config.h"
 #include "renderer/ui_overlay.h"
 #include "crash_log.h"
+#include "display_modes.h"
 #include "menu_hooks.h"
 #include "session_info.h"
 #include "timer_resolution.h"
@@ -38,8 +39,6 @@
 #include <rex/system/xam/content_manager.h>
 #include <rex/ui/imgui_dialog.h>
 #include <rex/ui/keybinds.h>
-#include <SDL3/SDL_stdinc.h>
-#include <SDL3/SDL_video.h>
 #include <toml++/toml.hpp>
 
 #include <algorithm>
@@ -439,7 +438,7 @@ class DantesInfernoApp : public rex::ReXApp {
     });
 
     video_menu::Configure(
-        config_path_for_menu_, QueryMonitorInfo(),
+        config_path_for_menu_, [this] { return QueryMonitorInfo(); },
         {[this](std::function<void()> fn) { app_context().CallInUIThread(std::move(fn)); },
          [this](bool on) { SetFpsOverlay(on); }});
 
@@ -771,59 +770,24 @@ class DantesInfernoApp : public rex::ReXApp {
     return graphics ? graphics->command_processor() : nullptr;
   }
 
+  // The monitor showing the game, read from the OS (see display_modes.h): its
+  // desktop size, and the highest refresh rate it runs at that size (Frame
+  // Rate offers multiples of 60 up to it).
   video_menu::MonitorInfo QueryMonitorInfo() const {
     video_menu::MonitorInfo info;
-    SDL_DisplayID display_id = 0;
-    int win_count = 0;
-    if (SDL_Window** wins = SDL_GetWindows(&win_count)) {
-      if (win_count > 0 && wins[0]) display_id = SDL_GetDisplayForWindow(wins[0]);
-      SDL_free(wins);
+    const display_modes::Monitor monitor = display_modes::QueryWithModes();
+    if (monitor.native_width > 0 && monitor.native_height > 0) {
+      info.native_width = monitor.native_width;
+      info.native_height = monitor.native_height;
     }
-    if (!display_id) display_id = SDL_GetPrimaryDisplay();
-    if (const SDL_DisplayMode* dm = display_id ? SDL_GetDesktopDisplayMode(display_id) : nullptr) {
-      if (dm->w > 0 && dm->h > 0) {
-        info.native_width = dm->w;
-        info.native_height = dm->h;
-      }
-      if (dm->refresh_rate > 1.0f) {
-        info.max_refresh = std::max(info.max_refresh, int(std::lround(dm->refresh_rate)));
+    info.max_refresh = std::max(info.max_refresh, monitor.native_refresh);
+    for (const display_modes::Mode& m : monitor.modes) {
+      if (m.width == info.native_width && m.height == info.native_height) {
+        info.max_refresh = std::max(info.max_refresh, m.refresh);
       }
     }
-    const double native_aspect = double(info.native_width) / double(info.native_height);
-    auto is_clean_mode = [native_aspect](int w, int h) {
-      if (w < 1280 || h < 720) return false;
-      const double ratio = double(w) / double(h);
-      return std::abs(ratio - native_aspect) < 0.025;
-    };
-    std::set<std::pair<int, int>> unique_sizes;
-    unique_sizes.emplace(info.native_width, info.native_height);
-    int mode_count = 0;
-    if (SDL_DisplayMode** modes =
-            display_id ? SDL_GetFullscreenDisplayModes(display_id, &mode_count) : nullptr) {
-      for (int i = 0; i < mode_count; ++i) {
-        const SDL_DisplayMode* m = modes[i];
-        if (!m) continue;
-        if (m->refresh_rate > 1.0f) {
-          info.max_refresh = std::max(info.max_refresh, int(std::lround(m->refresh_rate)));
-        }
-        if (is_clean_mode(m->w, m->h)) {
-          unique_sizes.emplace(m->w, m->h);
-        }
-      }
-      SDL_free(modes);
-    }
-    info.resolutions.assign(unique_sizes.begin(), unique_sizes.end());
-    std::sort(info.resolutions.begin(), info.resolutions.end(), [](const auto& a, const auto& b) {
-      const int64_t pa = int64_t(a.first) * a.second;
-      const int64_t pb = int64_t(b.first) * b.second;
-      if (pa != pb) return pa > pb;
-      return a.first > b.first;
-    });
-    auto native_it = std::find(info.resolutions.begin(), info.resolutions.end(),
-                               std::make_pair(info.native_width, info.native_height));
-    if (native_it != info.resolutions.end() && native_it != info.resolutions.begin()) {
-      std::rotate(info.resolutions.begin(), native_it, native_it + 1);
-    }
+    REXLOG_INFO("VIDEO: monitor {}x{} @ {} Hz", info.native_width, info.native_height,
+                info.max_refresh);
     return info;
   }
 

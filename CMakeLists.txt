@@ -60,6 +60,7 @@ set(DANTESINFERNO_SOURCES
     src/fence_wait_hooks.cpp
     src/frame_rate_hooks.cpp
     src/memory_hooks.cpp
+    src/display_modes.cpp
     src/menu_hooks.cpp
     src/movie_hooks.cpp
     src/timer_resolution.cpp

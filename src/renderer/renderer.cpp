@@ -2,6 +2,7 @@
 #include "path_util.h"
 
 #include "button_glyphs.h"
+#include "display_modes.h"
 #include "draw_renderer.h"
 #include "guest_gpu_state.h"
 #include "guest_memory.h"
@@ -41,8 +42,6 @@
 #include <rex/logging/macros.h>
 #include <rex/ui/window.h>
 
-#include <SDL3/SDL_stdinc.h>
-#include <SDL3/SDL_video.h>
 #if !defined(_WIN32)
 #include <SDL3/SDL.h>
 #endif
@@ -276,15 +275,9 @@ struct RenderScale {
 std::atomic<double> g_monitor_aspect{0.0};
 
 double QueryMonitorAspect() {
-  SDL_DisplayID display_id = 0;
-  int win_count = 0;
-  if (SDL_Window** wins = SDL_GetWindows(&win_count)) {
-    if (win_count > 0 && wins[0]) display_id = SDL_GetDisplayForWindow(wins[0]);
-    SDL_free(wins);
-  }
-  if (!display_id) display_id = SDL_GetPrimaryDisplay();
-  if (const SDL_DisplayMode* dm = display_id ? SDL_GetDesktopDisplayMode(display_id) : nullptr) {
-    if (dm->w > 0 && dm->h > 0) return double(dm->w) / double(dm->h);
+  const display_modes::Monitor monitor = display_modes::QueryNative();
+  if (monitor.native_width > 0 && monitor.native_height > 0) {
+    return double(monitor.native_width) / double(monitor.native_height);
   }
   return 0.0;
 }

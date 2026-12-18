@@ -13,7 +13,9 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -21,6 +23,7 @@
 #include <mutex>
 #include <set>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -44,6 +47,9 @@ constexpr uint32_t kSubtitlesValue = 0x82B5DCD8u;
 constexpr uint32_t kOnLabel = 0x8215DE3Cu;
 constexpr uint32_t kOffLabel = 0x8215DE28u;
 constexpr uint32_t kBackSoundGlobal = 0x82CA6420u;
+// The sounds sub_823CEF10 plays when a list value steps right / left.
+constexpr uint32_t kStepRightSoundGlobal = 0x82CA6BECu;
+constexpr uint32_t kStepLeftSoundGlobal = 0x82CA6910u;
 constexpr uint32_t kCountFunction = 0x823D1948u;
 constexpr uint32_t kLabelFunction = 0x823D1A50u;
 constexpr uint32_t kSetFunction = 0x823D1A68u;
@@ -67,11 +73,15 @@ struct Setting {
   std::function<int()> current;
   std::function<void(int)> apply;
   int selected = 0;
+  // Shows only the current value, as text in the value column like every
+  // other entry; left/right (and A) step it and stop at the ends.
+  bool stepper = false;
 };
 
 std::recursive_mutex g_mutex;
 std::filesystem::path g_config_path;
 video_menu::MonitorInfo g_monitor;
+std::function<video_menu::MonitorInfo()> g_query_monitor;
 video_menu::Handlers g_handlers;
 std::vector<Setting> g_settings;
 uint32_t g_block = 0;
@@ -90,6 +100,31 @@ bool ParseResolution(const std::string& text, int& w, int& h) {
   return std::sscanf(text.c_str(), "%dx%d", &w, &h) == 2 && w >= 320 && h >= 320;
 }
 
+// Internal resolution as a percentage of the display resolution, in the same
+// steps and with the same rounding as the launcher's slider (DisplayOptions.cs),
+// so both show the same value for the same render_resolution.
+constexpr int kScaleStep = 5;
+constexpr int kScaleMax = 200;
+// The renderer never draws the game below its own 720 lines.
+constexpr int kMinRenderHeight = 720;
+
+// The size the game is shown at: the launcher's display resolution (exclusive
+// fullscreen mode), else the monitor's own.
+std::pair<int, int> DisplaySize() {
+  int w = 0, h = 0;
+  if (ParseResolution(rex::cvar::Query<std::string>("fullscreen_exclusive"), w, h)) return {w, h};
+  return {g_monitor.native_width, g_monitor.native_height};
+}
+
+int MinScale(int display_height) {
+  int pct = (kMinRenderHeight * 100 + display_height - 1) / display_height;
+  pct = (pct + kScaleStep - 1) / kScaleStep * kScaleStep;
+  return std::clamp(pct, kScaleStep, 100);
+}
+
+// Even sizes, rounded half up.
+int ScaleSide(int side, int pct) { return pct == 100 ? side : (side * pct + 100) / 200 * 2; }
+
 void RunOnUiThread(std::function<void()> fn) {
   if (g_handlers.run_on_ui_thread) {
     g_handlers.run_on_ui_thread(std::move(fn));
@@ -97,6 +132,83 @@ void RunOnUiThread(std::function<void()> fn) {
     fn();
   }
 }
+
+// Runs the last scheduled change once no other has come for kSettle, under
+// g_mutex. Each internal resolution step rebuilds every render target; a quick
+// run of steps would pile up GPU memory faster than the renderer frees it and
+// stall it, so the run costs one rebuild instead. The value text still
+// changes on every press.
+class SettledApply {
+ public:
+  static constexpr auto kSettle = std::chrono::milliseconds(350);
+
+  void Schedule(std::function<void()> fn) {
+    std::lock_guard lock(mutex_);
+    pending_ = std::move(fn);
+    deadline_ = std::chrono::steady_clock::now() + kSettle;
+    if (!worker_.joinable()) worker_ = std::thread([this] { Run(); });
+    cv_.notify_one();
+  }
+
+  // Runs a pending change now (leaving the menu, shutdown).
+  void Flush() {
+    std::function<void()> fn;
+    {
+      std::lock_guard lock(mutex_);
+      fn = std::move(pending_);
+      pending_ = nullptr;
+    }
+    if (fn) {
+      std::lock_guard lock(g_mutex);
+      fn();
+    }
+  }
+
+  // Call without g_mutex held: the worker may be waiting for it.
+  void Stop() {
+    Flush();
+    {
+      std::lock_guard lock(mutex_);
+      stop_ = true;
+      cv_.notify_one();
+    }
+    if (worker_.joinable()) worker_.join();
+    std::lock_guard lock(mutex_);
+    stop_ = false;
+  }
+
+ private:
+  void Run() {
+    std::unique_lock lock(mutex_);
+    while (!stop_) {
+      if (!pending_) {
+        cv_.wait(lock);
+        continue;
+      }
+      if (cv_.wait_until(lock, deadline_) == std::cv_status::no_timeout) continue;
+      if (std::chrono::steady_clock::now() < deadline_ || !pending_) continue;
+      std::function<void()> fn = std::move(pending_);
+      pending_ = nullptr;
+      lock.unlock();
+      {
+        std::lock_guard menu_lock(g_mutex);
+        fn();
+      }
+      lock.lock();
+    }
+  }
+
+  std::mutex mutex_;
+  std::condition_variable cv_;
+  std::function<void()> pending_;
+  std::chrono::steady_clock::time_point deadline_;
+  std::thread worker_;
+  bool stop_ = false;
+};
+
+// Never destroyed: a joinable std::thread in a static destructor would
+// terminate the process if the game hard-exits without OnShutdown.
+SettledApply& g_settled_apply = *new SettledApply;
 
 void SetCvar(const char* name, std::string value) {
   RunOnUiThread([name, value = std::move(value)] { rex::cvar::SetFlagByName(name, value); });
@@ -166,28 +278,34 @@ int Nearest(const std::vector<double>& values, double value) {
 void BuildSettings() {
   using game_language::Tr;
   g_settings.clear();
+  if (g_query_monitor) {
+    g_monitor = g_query_monitor();
+    g_query_monitor = nullptr;
+  }
 
-  // 1. Resolution (filtered real monitor hardware modes only, native first).
+  // 1. Internal resolution: what the game renders at, as a percentage of the
+  // display resolution (the launcher sets that one). Below 100 the picture is
+  // upscaled (FSR when on), above it is downsampled. Applies at once.
   {
     Setting s;
-    s.label = Tr(game_language::kResolution);
-    std::vector<std::pair<int, int>> sizes = g_monitor.resolutions;
-    if (sizes.empty()) {
-      sizes.emplace_back(g_monitor.native_width, g_monitor.native_height);
+    s.label = Tr(game_language::kInternalResolution);
+    s.stepper = true;
+    const auto [dw, dh] = DisplaySize();
+    std::vector<std::pair<int, int>> sizes;
+    for (int pct = MinScale(dh); pct <= kScaleMax; pct += kScaleStep) {
+      const int w = ScaleSide(dw, pct), h = ScaleSide(dh, pct);
+      sizes.emplace_back(w, h);
+      s.options.push_back({Resolution(w, h) + " (" + std::to_string(pct) + "%)"});
     }
-    int cw = 0, ch = 0;
-    if (ParseResolution(g_resolution_cached, cw, ch) &&
-        std::find(sizes.begin(), sizes.end(), std::make_pair(cw, ch)) == sizes.end()) {
-      sizes.emplace_back(cw, ch);
-    }
-    for (const auto& [w, h] : sizes) s.options.push_back({Resolution(w, h)});
-    s.current = [sizes] {
+    // The step nearest the internal resolution's height; unset = 100%.
+    s.current = [sizes, display_height = dh] {
       int w = 0, h = 0;
-      if (!ParseResolution(g_resolution_cached, w, h)) return 0;
-      for (int i = 0; i < int(sizes.size()); ++i) {
-        if (sizes[i].first == w && sizes[i].second == h) return i;
+      if (!ParseResolution(g_resolution_cached, w, h)) h = display_height;
+      int best = 0;
+      for (int i = 1; i < int(sizes.size()); ++i) {
+        if (std::abs(sizes[i].second - h) < std::abs(sizes[best].second - h)) best = i;
       }
-      return 0;
+      return best;
     };
     s.apply = [sizes](int i) {
       std::string value = Resolution(sizes[i].first, sizes[i].second);
@@ -406,12 +524,12 @@ uint32_t QueryButton(PPCContext& ctx, uint8_t* base, void (*fn)(PPCContext&, uin
   return result;
 }
 
-void PlayBackSound(PPCContext& ctx, uint8_t* base) {
+void PlaySound(PPCContext& ctx, uint8_t* base, uint32_t sound_global) {
   const uint32_t stack = ctx.r1.u32;
   const uint32_t sound_struct = (stack - 64) & ~15u;
   const uint32_t frame = sound_struct - 128;
   guest::Store32(base, frame, stack);
-  guest::Store32(base, sound_struct + 0, guest::Load32(base, kBackSoundGlobal));
+  guest::Store32(base, sound_struct + 0, guest::Load32(base, sound_global));
   *guest::Ptr(base, sound_struct + 4) = 0;
   guest::Store32(base, sound_struct + 8, 0);
   ctx.r1.u32 = frame;
@@ -462,9 +580,33 @@ void Rebuild(PPCContext& ctx, uint8_t* base, uint32_t screen, const std::vector<
   ctx.r1.u32 = stack;
 }
 
+// Redraws the list in place (labels are read again through the label hook),
+// keeping the selected row.
+void Redraw(PPCContext& ctx, uint8_t* base, uint32_t screen, uint32_t row) {
+  const uint32_t stack = ctx.r1.u32;
+  const uint32_t frame = (stack - 128) & ~15u;
+  guest::Store32(base, frame, stack);
+  ctx.r1.u32 = frame;
+  ctx.r3.u32 = screen;
+  sub_823CED48(ctx, base);
+  guest::Store32(base, screen + kSelectedRowOffset, row);
+  ctx.r1.u32 = frame;
+  ctx.r3.u32 = screen;
+  sub_823D8BF8(ctx, base);
+  ctx.r1.u32 = stack;
+}
+
 void EnterVideo(PPCContext& ctx, uint8_t* base, uint32_t screen) {
+  if (!EnsureSetup()) return;
   auto normal = g_normal_lists.find(screen);
-  if (normal == g_normal_lists.end() || !EnsureSetup()) return;
+  if (normal == g_normal_lists.end()) {
+    // The list on screen is the normal Options list (it holds the Video row
+    // being selected): keep it to come back to.
+    normal = g_normal_lists.emplace(screen, ReadList(base, screen)).first;
+    for (uint32_t i = 0; i < normal->second.size(); ++i) {
+      if (Get32(normal->second[i], kMenuItemTarget) == g_marker) g_video_row_index[screen] = i;
+    }
+  }
   const Item* templ = nullptr;
   for (const auto& item : normal->second) {
     if (Get32(item, kMenuItemValue) == kSubtitlesValue) templ = &item;
@@ -492,6 +634,7 @@ void EnterVideo(PPCContext& ctx, uint8_t* base, uint32_t screen) {
 }
 
 void LeaveVideo(PPCContext& ctx, uint8_t* base, uint32_t screen, bool refresh) {
+  g_settled_apply.Flush();
   g_wrap_object = 0;
   g_video_screens.erase(screen);
   auto normal = g_normal_lists.find(screen);
@@ -505,10 +648,13 @@ void LeaveVideo(PPCContext& ctx, uint8_t* base, uint32_t screen, bool refresh) {
 
 namespace video_menu {
 
-void Configure(const std::filesystem::path& config_path, MonitorInfo monitor, Handlers handlers) {
+void Configure(const std::filesystem::path& config_path,
+               std::function<MonitorInfo()> query_monitor, Handlers handlers) {
+  g_settled_apply.Stop();
   std::lock_guard lock(g_mutex);
   g_config_path = config_path;
-  g_monitor = std::move(monitor);
+  g_monitor = {};
+  g_query_monitor = std::move(query_monitor);
   g_handlers = std::move(handlers);
   g_resolution_cached = rex::cvar::Query<std::string>("dante_resolution");
 }
@@ -542,6 +688,12 @@ REX_HOOK_RAW(sub_823D1ED0) {
                      kMenuItemLabelSize) == 0) {
       calibration = i;
     }
+  }
+  for (const auto& item : items) {
+    REXLOG_DEBUG("VIDEO: options row '{}' type {}",
+                 std::string(reinterpret_cast<const char*>(item.data()),
+                             strnlen(reinterpret_cast<const char*>(item.data()), kMenuItemLabelSize)),
+                 Get32(item, kMenuItemType));
   }
   if (calibration < 0) {
     REXLOG_WARN("VIDEO: no Video Calibration entry in the options menu");
@@ -590,7 +742,7 @@ REX_HOOK_RAW(sub_823CEA28) {
         const uint32_t confirm_btn = QueryButton(ctx, base, sub_82597DB8);
 
         if (input == back_btn && *guest::Ptr(base, screen + kMenuBackEnabledOffset) != 0) {
-          PlayBackSound(ctx, base);
+          PlaySound(ctx, base, kBackSoundGlobal);
           LeaveVideo(ctx, base, screen, true);
           ctx.r3.u64 = 0;
           return;
@@ -601,7 +753,23 @@ REX_HOOK_RAW(sub_823CEA28) {
           Setting& s = g_settings[row];
           const int count = int(s.options.size());
           const uint32_t obj = g_objects + row * kObjectStride;
-          if (count >= 2) {
+          if (s.stepper) {
+            const int dir = input == kInputLeft ? -1
+                            : (input == kInputRight || input == confirm_btn) ? 1
+                                                                             : 0;
+            if (dir) {
+              const int next = std::clamp(s.selected + dir, 0, count - 1);
+              if (next != s.selected) {
+                s.selected = next;
+                REXLOG_INFO("VIDEO: {} -> {}", s.label, s.options[next].text);
+                g_settled_apply.Schedule([apply = s.apply, next] { apply(next); });
+                PlaySound(ctx, base, dir > 0 ? kStepRightSoundGlobal : kStepLeftSoundGlobal);
+                Redraw(ctx, base, screen, row);
+              }
+              ctx.r3.u64 = 0;
+              return;
+            }
+          } else if (count >= 2) {
             if (input == confirm_btn) {
               if (count == 2) {
                 StepOption(ctx, base, screen, s.selected == 0 ? 1 : -1);
@@ -659,8 +827,6 @@ REX_HOOK_RAW(sub_823D1E90) {
         g_video_screens.erase(screen);
       }
     }
-    g_normal_lists.erase(screen);
-    g_video_row_index.erase(screen);
   }
   __imp__sub_823D1E90(ctx, base);
 }
@@ -669,7 +835,7 @@ REX_EXTERN(__imp__sub_823D1948);
 REX_HOOK_RAW(sub_823D1948) {
   std::lock_guard lock(g_mutex);
   if (Setting* s = SettingFor(ctx.r3.u32)) {
-    ctx.r3.u64 = s->options.size();
+    ctx.r3.u64 = s->stepper ? 1 : s->options.size();
     return;
   }
   __imp__sub_823D1948(ctx, base);
@@ -679,7 +845,7 @@ REX_EXTERN(__imp__sub_823D1A50);
 REX_HOOK_RAW(sub_823D1A50) {
   std::lock_guard lock(g_mutex);
   if (Setting* s = SettingFor(ctx.r3.u32)) {
-    const uint32_t index = ctx.r4.u32;
+    const uint32_t index = s->stepper ? uint32_t(s->selected) : ctx.r4.u32;
     ctx.r3.u64 = index < s->options.size() ? s->options[index].guest_text : 0;
     return;
   }
@@ -691,7 +857,7 @@ REX_HOOK_RAW(sub_823D1A68) {
   std::lock_guard lock(g_mutex);
   if (Setting* s = SettingFor(ctx.r3.u32)) {
     const uint32_t index = ctx.r4.u32;
-    if (index < s->options.size() && int(index) != s->selected) {
+    if (!s->stepper && index < s->options.size() && int(index) != s->selected) {
       s->selected = int(index);
       REXLOG_INFO("VIDEO: {} -> {}", s->label,
                   s->options[index].text.empty() ? (index ? "On" : "Off")
@@ -712,7 +878,7 @@ REX_HOOK_RAW(sub_823D1A90) {
       ctx.r3.u64 = g_wrap_value;
       return;
     }
-    ctx.r3.u64 = uint32_t(s->selected);
+    ctx.r3.u64 = s->stepper ? 0 : uint32_t(s->selected);
     return;
   }
   __imp__sub_823D1A90(ctx, base);

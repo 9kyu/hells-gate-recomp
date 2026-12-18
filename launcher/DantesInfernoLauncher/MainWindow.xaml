@@ -414,23 +414,44 @@
                                             <RowDefinition Height="Auto" /><RowDefinition Height="Auto" /><RowDefinition Height="Auto" />
                                             <RowDefinition Height="Auto" /><RowDefinition Height="Auto" /><RowDefinition Height="Auto" />
                                             <RowDefinition Height="Auto" /><RowDefinition Height="Auto" /><RowDefinition Height="Auto" />
+                                            <RowDefinition Height="Auto" />
                                         </Grid.RowDefinitions>
                                         <Label x:Name="LabelDisplay" Grid.Row="0" Content="Display:" />
                                         <TextBlock x:Name="DetectedDisplayText" Grid.Row="0" Grid.Column="1" TextWrapping="Wrap" FontSize="12"
                                                    Foreground="{StaticResource TextSecondaryBrush}" VerticalAlignment="Center" Margin="8,0,0,0" />
-                                        <Label x:Name="LabelResolution" Grid.Row="1" Content="Resolution:" />
-                                        <ComboBox x:Name="ResolutionCombo" Grid.Row="1" Grid.Column="1" Margin="8,3,0,3" IsEditable="True" />
-                                        <Label x:Name="LabelAspectRatio" Grid.Row="2" Content="Aspect Ratio:" />
-                                        <ComboBox x:Name="AspectCombo" Grid.Row="2" Grid.Column="1" Margin="8,3,0,3" />
-                                        <Label x:Name="LabelFrameRate" Grid.Row="3" Content="Frame Rate:" />
-                                        <ComboBox x:Name="FrameRateCombo" Grid.Row="3" Grid.Column="1" Margin="8,3,0,3" />
-                                        <Label x:Name="LabelTextureFiltering" Grid.Row="4" Content="Texture Filtering:" />
-                                        <ComboBox x:Name="AnisoCombo" Grid.Row="4" Grid.Column="1" Margin="8,3,0,3" />
-                                        <Label x:Name="LabelShadowQuality" Grid.Row="5" Content="Shadow Quality:" />
-                                        <ComboBox x:Name="ShadowCombo" Grid.Row="5" Grid.Column="1" Margin="8,3,0,3" />
-                                        <CheckBox x:Name="FullscreenCheck" Grid.Row="6" Grid.ColumnSpan="2" Content="Fullscreen" Margin="0,8,0,4" />
-                                        <CheckBox x:Name="SmaaCheck" Grid.Row="7" Grid.ColumnSpan="2" Content="SMAA anti-aliasing" />
-                                        <CheckBox x:Name="FpsOverlayCheck" Grid.Row="8" Grid.ColumnSpan="2" Content="FPS Overlay" />
+                                        <Label x:Name="LabelDisplayResolution" Grid.Row="1" Content="Screen resolution:" />
+                                        <Grid Grid.Row="1" Grid.Column="1">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*" />
+                                                <ColumnDefinition Width="Auto" MinWidth="118" />
+                                            </Grid.ColumnDefinitions>
+                                            <Slider x:Name="DisplayResolutionSlider" Minimum="0" Maximum="0" TickFrequency="1"
+                                                    SmallChange="1" LargeChange="1" ValueChanged="DisplayResolutionSlider_ValueChanged" />
+                                            <TextBlock x:Name="DisplayResolutionText" Grid.Column="1" Margin="10,0,0,0" FontSize="12"
+                                                       VerticalAlignment="Center" TextAlignment="Right" />
+                                        </Grid>
+                                        <Label x:Name="LabelInternalResolution" Grid.Row="2" Content="Internal resolution:" />
+                                        <Grid Grid.Row="2" Grid.Column="1">
+                                            <Grid.ColumnDefinitions>
+                                                <ColumnDefinition Width="*" />
+                                                <ColumnDefinition Width="Auto" MinWidth="118" />
+                                            </Grid.ColumnDefinitions>
+                                            <Slider x:Name="InternalResolutionSlider" Minimum="45" Maximum="200" Value="100" TickFrequency="5"
+                                                    SmallChange="5" LargeChange="5" ValueChanged="InternalResolutionSlider_ValueChanged" />
+                                            <TextBlock x:Name="InternalResolutionText" Grid.Column="1" Margin="10,0,0,0" FontSize="12"
+                                                       VerticalAlignment="Center" TextAlignment="Right" />
+                                        </Grid>
+                                        <Label x:Name="LabelAspectRatio" Grid.Row="3" Content="Aspect Ratio:" />
+                                        <ComboBox x:Name="AspectCombo" Grid.Row="3" Grid.Column="1" Margin="8,3,0,3" />
+                                        <Label x:Name="LabelFrameRate" Grid.Row="4" Content="Frame Rate:" />
+                                        <ComboBox x:Name="FrameRateCombo" Grid.Row="4" Grid.Column="1" Margin="8,3,0,3" />
+                                        <Label x:Name="LabelTextureFiltering" Grid.Row="5" Content="Texture Filtering:" />
+                                        <ComboBox x:Name="AnisoCombo" Grid.Row="5" Grid.Column="1" Margin="8,3,0,3" />
+                                        <Label x:Name="LabelShadowQuality" Grid.Row="6" Content="Shadow Quality:" />
+                                        <ComboBox x:Name="ShadowCombo" Grid.Row="6" Grid.Column="1" Margin="8,3,0,3" />
+                                        <CheckBox x:Name="FullscreenCheck" Grid.Row="7" Grid.ColumnSpan="2" Content="Fullscreen" Margin="0,8,0,4" />
+                                        <CheckBox x:Name="SmaaCheck" Grid.Row="8" Grid.ColumnSpan="2" Content="SMAA anti-aliasing" />
+                                        <CheckBox x:Name="FpsOverlayCheck" Grid.Row="9" Grid.ColumnSpan="2" Content="FPS Overlay" />
                                     </Grid>
                                 </GroupBox>
 

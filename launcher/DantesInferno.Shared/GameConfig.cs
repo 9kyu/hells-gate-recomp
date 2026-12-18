@@ -131,11 +131,19 @@ namespace DantesInferno
             set { this["game_data_root"] = value; }
         }
 
-        // "WIDTHxHEIGHT"; empty = the display's resolution.
+        // Internal resolution, "WIDTHxHEIGHT"; empty = the display resolution. The
+        // game's Options > Video slider writes it too.
         public string RenderResolution
         {
             get { return this["render_resolution"] ?? ""; }
             set { this["render_resolution"] = value; }
+        }
+
+        // Display resolution (monitor mode), "WIDTHxHEIGHT"; empty = the monitor's own.
+        public string DisplayResolution
+        {
+            get { return this["display_resolution"] ?? ""; }
+            set { this["display_resolution"] = value; }
         }
 
         public string Aspect

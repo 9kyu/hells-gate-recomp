@@ -227,6 +227,63 @@ namespace DantesInferno
             return options;
         }
 
+        // Display resolution: the monitor mode the game runs in. Empty, invalid or a
+        // mode the monitor lacks means its own (borderless fullscreen).
+        public static string DisplayResolutionFor(GameConfig config, DisplayAspect display, List<string> modes)
+        {
+            int width, height;
+            if (TryParseResolution(config.DisplayResolution, out width, out height))
+            {
+                string mode = FormatResolution(width, height);
+                if (modes == null || modes.Contains(mode))
+                    return mode;
+            }
+            return NativeResolution(display);
+        }
+
+        // Internal resolution as a percentage of the display resolution. The
+        // game's Options > Video slider uses the same steps and rounding
+        // (src/video_menu.cpp), so both show the same value.
+        public const int ScaleStep = 5;
+        public const int ScaleMax = 200;
+        // The renderer never draws the game below its own 720 lines.
+        private const int MinRenderHeight = 720;
+
+        public static int MinScale(int displayHeight)
+        {
+            int pct = (MinRenderHeight * 100 + displayHeight - 1) / displayHeight;
+            pct = (pct + ScaleStep - 1) / ScaleStep * ScaleStep;
+            return Math.Max(ScaleStep, Math.Min(100, pct));
+        }
+
+        // Even sizes, rounded half up (integer maths, identical to the game's).
+        public static int ScaleSide(int side, int pct)
+        {
+            return pct == 100 ? side : (side * pct + 100) / 200 * 2;
+        }
+
+        public static string ScaledResolution(int displayWidth, int displayHeight, int pct)
+        {
+            return FormatResolution(ScaleSide(displayWidth, pct), ScaleSide(displayHeight, pct));
+        }
+
+        // The slider step whose height is nearest the internal resolution's;
+        // 100 when it is not set.
+        public static int ScaleFor(string internalResolution, int displayWidth, int displayHeight)
+        {
+            int width, height;
+            int min = MinScale(displayHeight);
+            if (!TryParseResolution(internalResolution, out width, out height))
+                return 100;
+            int best = min;
+            for (int pct = min; pct <= ScaleMax; pct += ScaleStep)
+            {
+                if (Math.Abs(ScaleSide(displayHeight, pct) - height) < Math.Abs(ScaleSide(displayHeight, best) - height))
+                    best = pct;
+            }
+            return best;
+        }
+
         // Highest frame rate the display shows: above its refresh rate the
         // driver can hold presents to the refresh and slow the game down.
         // 59.94 Hz modes report 59.
@@ -333,13 +390,16 @@ namespace DantesInferno
                 add("render_target_path_d3d12", null);
                 add("native_render_scale", null);
                 int width, height;
+                string displayMode = DisplayResolutionFor(config, display, null);
                 string resolution = TryParseResolution(config.RenderResolution, out width, out height)
                     ? FormatResolution(width, height)
-                    : NativeResolution(display);
+                    : displayMode;
+                // renderer=dante renders offscreen at dante_resolution (the internal
+                // resolution) and scales it into the swapchain.
                 add("dante_resolution", resolution);
-                // renderer=dante renders offscreen at dante_resolution and scales/presents into
-                // the swapchain, so borderless fullscreen preserves desktop refresh rate & VRR.
-                add("fullscreen_exclusive", null);
+                // The display resolution: the monitor's own stays borderless (desktop
+                // refresh rate & VRR); any other switches the monitor to that mode.
+                add("fullscreen_exclusive", displayMode == NativeResolution(display) ? null : displayMode);
                 add("dante_smaa", config.Smaa ? "true" : "false");
                 add("dante_shadow_scale", NormalizeShadowScale(config.ShadowScale).ToString(CultureInfo.InvariantCulture));
             }

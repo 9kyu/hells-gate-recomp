@@ -45,8 +45,9 @@ inline const char* Tr(const Text& text) {
 // Spelling follows the game's own strings ("Calibrage vid\xC3\xA9o",
 // "Dise\xC3\xB1" "adores de v\xC3\xAD" "deo").
 inline constexpr Text kVideo = {"Video", "Vid\xC3\xA9o", "V\xC3\xAD" "deo", "Video", "Video"};
-inline constexpr Text kResolution = {"Resolution", "R\xC3\xA9solution", "Resoluci\xC3\xB3n",
-                                     "Aufl\xC3\xB6sung", "Risoluzione"};
+inline constexpr Text kInternalResolution = {"Internal Resolution", "R\xC3\xA9solution interne",
+                                             "Resoluci\xC3\xB3n interna", "Interne Aufl\xC3\xB6sung",
+                                             "Risoluzione interna"};
 inline constexpr Text kAspectRatio = {"Aspect Ratio", "Format d'image", "Relaci\xC3\xB3n de aspecto",
                                       "Seitenverh\xC3\xA4ltnis", "Proporzioni"};
 inline constexpr Text kAspectAuto = {"Auto", "Auto", "Auto", "Auto", "Auto"};

@@ -18,7 +18,8 @@ namespace DantesInferno.Launcher
         private string _installDir;
         private bool _gameRunning;
         private DisplayAspect _displayAspect;
-        private List<string> _resolutionOptions;
+        // Monitor modes with its aspect, smallest first (the screen resolution slider).
+        private List<string> _displayModes;
         private string _launcherLanguage = LauncherLocalizer.DefaultLanguage;
         private bool _populatingLauncherLanguage;
         private readonly bool _autoPlay = Environment.GetCommandLineArgs()
@@ -170,11 +171,7 @@ namespace DantesInferno.Launcher
                 _displayAspect.DetectedWidth, _displayAspect.DetectedHeight, _displayAspect.RefreshRate,
                 _displayAspect.Name);
 
-            _resolutionOptions = DisplayOptions.BuildResolutionOptions(_displayAspect);
-            ResolutionCombo.ItemsSource = _resolutionOptions;
-            ResolutionCombo.Text = DisplayOptions.TryParseResolution(_config.RenderResolution, out int width, out int height)
-                ? DisplayOptions.FormatResolution(width, height)
-                : DisplayOptions.NativeResolution(_displayAspect);
+            PopulateResolutionSliders();
 
             var aspectOptions = new List<AspectOption>
             {
@@ -360,7 +357,8 @@ namespace DantesInferno.Launcher
 
             GroupGraphics.Header = Lt(LauncherLocalizer.GroupGraphics);
             LabelDisplay.Content = Lt(LauncherLocalizer.LabelDisplay);
-            LabelResolution.Content = Lt(LauncherLocalizer.LabelResolution);
+            LabelDisplayResolution.Content = Lt(LauncherLocalizer.LabelDisplayResolution);
+            LabelInternalResolution.Content = Lt(LauncherLocalizer.LabelInternalResolution);
             LabelAspectRatio.Content = Lt(LauncherLocalizer.LabelAspectRatio);
             FpsOverlayCheck.Content = _launcherLanguage == "es" ? "Mostrar FPS y tiempo por fotograma" : "FPS Overlay";
             LabelFrameRate.Content = Lt(LauncherLocalizer.LabelFrameRate);
@@ -385,7 +383,8 @@ namespace DantesInferno.Launcher
             SettingsAppliedNoteText.Text = Lt(LauncherLocalizer.SettingsAppliedNote);
             ApplyRecommendedButton.Content = Lt(LauncherLocalizer.ResetToRecommended);
             SaveSettingsButton.Content = Lt(LauncherLocalizer.SaveSettings);
-            ResolutionCombo.ToolTip = Lt(LauncherLocalizer.ResolutionTooltip);
+            DisplayResolutionSlider.ToolTip = Lt(LauncherLocalizer.DisplayResolutionTooltip);
+            InternalResolutionSlider.ToolTip = Lt(LauncherLocalizer.InternalResolutionTooltip);
             AspectCombo.ToolTip = Lt(LauncherLocalizer.AspectTooltip);
             FrameRateCombo.ToolTip = Lt(LauncherLocalizer.FrameRateTooltip);
             LanguageCombo.ToolTip = Lt(LauncherLocalizer.LanguageGameTooltip);
@@ -594,19 +593,96 @@ namespace DantesInferno.Launcher
             catch { }
         }
 
-        // False (with a message) when the typed resolution is not WIDTHxHEIGHT.
+        // Screen resolution: a slider over the monitor's own modes. Internal
+        // resolution: a slider in percent of it, the same steps as the game's
+        // Options > Video entry, which writes render_resolution too.
+        private void PopulateResolutionSliders()
+        {
+            var modes = DisplayOptions.BuildResolutionOptions(_displayAspect);
+            modes.Sort((a, b) =>
+            {
+                DisplayOptions.TryParseResolution(a, out int aw, out int ah);
+                DisplayOptions.TryParseResolution(b, out int bw, out int bh);
+                int cmp = ((long)aw * ah).CompareTo((long)bw * bh);
+                return cmp != 0 ? cmp : aw.CompareTo(bw);
+            });
+            _displayModes = null;
+            DisplayResolutionSlider.Maximum = Math.Max(0, modes.Count - 1);
+            DisplayResolutionSlider.IsEnabled = modes.Count > 1;
+            string display = DisplayOptions.DisplayResolutionFor(_config, _displayAspect, modes);
+            DisplayResolutionSlider.Value = Math.Max(0, modes.IndexOf(display));
+            _displayModes = modes;
+
+            SelectedDisplaySize(out int width, out int height);
+            InternalResolutionSlider.Minimum = DisplayOptions.MinScale(height);
+            InternalResolutionSlider.Maximum = DisplayOptions.ScaleMax;
+            InternalResolutionSlider.Value = DisplayOptions.ScaleFor(_config.RenderResolution, width, height);
+            UpdateResolutionTexts();
+        }
+
+        private string SelectedDisplayMode()
+        {
+            int index = (int)Math.Round(DisplayResolutionSlider.Value);
+            return _displayModes != null && index >= 0 && index < _displayModes.Count
+                ? _displayModes[index]
+                : DisplayOptions.NativeResolution(_displayAspect);
+        }
+
+        private void SelectedDisplaySize(out int width, out int height)
+        {
+            if (!DisplayOptions.TryParseResolution(SelectedDisplayMode(), out width, out height))
+            {
+                width = _displayAspect.DetectedWidth;
+                height = _displayAspect.DetectedHeight;
+            }
+        }
+
+        // The slider's value in whole steps: snap-to-tick only covers dragging,
+        // not the keyboard or UI Automation.
+        private int SelectedScale()
+        {
+            int step = DisplayOptions.ScaleStep;
+            int pct = (int)Math.Round(InternalResolutionSlider.Value / step, MidpointRounding.AwayFromZero) * step;
+            return Math.Max((int)InternalResolutionSlider.Minimum, Math.Min(DisplayOptions.ScaleMax, pct));
+        }
+
+        private void UpdateResolutionTexts()
+        {
+            if (_displayModes == null)
+                return;
+            SelectedDisplaySize(out int width, out int height);
+            DisplayResolutionText.Text = string.Format(CultureInfo.InvariantCulture, "{0} \u00D7 {1}", width, height);
+            int pct = SelectedScale();
+            InternalResolutionText.Text = string.Format(CultureInfo.InvariantCulture, "{0} \u00D7 {1}  \u00B7  {2}%",
+                DisplayOptions.ScaleSide(width, pct), DisplayOptions.ScaleSide(height, pct), pct);
+        }
+
+        // A new screen resolution keeps the internal one's percentage.
+        private void DisplayResolutionSlider_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
+        {
+            if (_displayModes == null)
+                return;
+            SelectedDisplaySize(out int width, out int height);
+            InternalResolutionSlider.Minimum = DisplayOptions.MinScale(height);
+            UpdateResolutionTexts();
+        }
+
+        private void InternalResolutionSlider_ValueChanged(object sender, RoutedPropertyChangedEventArgs<double> e)
+        {
+            if (_displayModes != null && InternalResolutionSlider.Value != SelectedScale())
+            {
+                InternalResolutionSlider.Value = SelectedScale();
+                return;
+            }
+            UpdateResolutionTexts();
+        }
+
         private bool SaveSettingsToConfig()
         {
-            if (!DisplayOptions.TryParseResolution(ResolutionCombo.Text, out int width, out int height))
-            {
-                MessageBox.Show(string.Format(CultureInfo.InvariantCulture,
-                        "'{0}' is not a resolution. Use WIDTHxHEIGHT, for example 2560x1440 ({1} to {2} pixels per side).",
-                        ResolutionCombo.Text, DisplayOptions.MinResolution, DisplayOptions.MaxResolution),
-                    "Resolution", MessageBoxButton.OK, MessageBoxImage.Warning);
-                return false;
-            }
-            _config.RenderResolution = DisplayOptions.FormatResolution(width, height);
-            ResolutionCombo.Text = _config.RenderResolution;
+            string display = SelectedDisplayMode();
+            _config.DisplayResolution = display == DisplayOptions.NativeResolution(_displayAspect) ? "" : display;
+            SelectedDisplaySize(out int width, out int height);
+            _config.RenderResolution = DisplayOptions.ScaledResolution(width, height, SelectedScale());
 
             _config.Aspect = AspectCombo.SelectedValue as string;
             if (FrameRateCombo.SelectedValue is int frameRate)
@@ -1403,7 +1479,8 @@ namespace DantesInferno.Launcher
 
         private void ApplyUltimateProfile(string mode)
         {
-            ResolutionCombo.Text = mode == "fast" ? "1920x1080" : "2560x1440";
+            // Fast renders at 75% of the screen (1080p on a 1440p monitor), the others at 100%.
+            InternalResolutionSlider.Value = mode == "fast" ? 75 : 100;
             ShadowCombo.SelectedValue = mode == "quality" ? 4 : 2;
             FrameRateCombo.SelectedValue = Math.Min(120, DisplayOptions.MaxFrameRate(_displayAspect));
             AspectCombo.SelectedValue = DisplayOptions.AspectAuto;
@@ -1420,6 +1497,7 @@ namespace DantesInferno.Launcher
                 ApplyUltimateProfile("balanced");
                 return;
             }
+            _config.DisplayResolution = "";
             _config.RenderResolution = DisplayOptions.NativeResolution(_displayAspect);
             _config.Aspect = DisplayOptions.AspectAuto;
             _config.FrameRate = Math.Min(DisplayOptions.DefaultFrameRate, DisplayOptions.MaxFrameRate(_displayAspect));
