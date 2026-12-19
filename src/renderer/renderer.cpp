@@ -2164,7 +2164,6 @@ void AfterSwap(const CallArgs& a, const uint8_t* base, bool log_next_frame) {
     g_shadow_map_factor = factor;
     REXLOG_INFO("DanteDevice: shadow map scale {}", factor);
   }
-  UpdateRenderScale(base);
 
   uint32_t front = a.r[1];
   uint32_t address = 0;
@@ -2285,6 +2284,9 @@ void AfterSwap(const CallArgs& a, const uint8_t* base, bool log_next_frame) {
   if (!g_device->UpdateWindowSize()) {  // minimized
     g_device->Context()->Flush();
     g_device->Context()->FinishFrame();
+    // Present() normally frees what the GPU has finished with; nothing is
+    // presented while minimized, so free it here or it piles up.
+    g_device->RenderDevice()->ReleaseStaleResources();
     return;
   }
   g_device->SetFsr(REXCVAR_GET(dante_fsr), float(REXCVAR_GET(dante_fsr_sharpness)));
@@ -2295,6 +2297,9 @@ void AfterSwap(const CallArgs& a, const uint8_t* base, bool log_next_frame) {
   } else {
     PresentTestPattern();
   }
+  // After presenting: this frame was drawn at the old scale, so a new display
+  // aspect must not letterbox it.
+  UpdateRenderScale(base);
   GpuTimingEndFrame();
   {
     std::lock_guard present_lock(g_present_mutex);

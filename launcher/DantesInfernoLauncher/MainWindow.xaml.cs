@@ -360,7 +360,7 @@ namespace DantesInferno.Launcher
             LabelDisplayResolution.Content = Lt(LauncherLocalizer.LabelDisplayResolution);
             LabelInternalResolution.Content = Lt(LauncherLocalizer.LabelInternalResolution);
             LabelAspectRatio.Content = Lt(LauncherLocalizer.LabelAspectRatio);
-            FpsOverlayCheck.Content = _launcherLanguage == "es" ? "Mostrar FPS y tiempo por fotograma" : "FPS Overlay";
+            FpsOverlayCheck.Content = Lt(LauncherLocalizer.LabelFpsOverlay);
             LabelFrameRate.Content = Lt(LauncherLocalizer.LabelFrameRate);
             LabelTextureFiltering.Content = Lt(LauncherLocalizer.LabelTextureFiltering);
             LabelGameLanguage.Content = Lt(LauncherLocalizer.LabelGameLanguage);
@@ -433,10 +433,8 @@ namespace DantesInferno.Launcher
             if (languageItems.Count == 0)
                 languageItems.Add(new KeyValuePair<uint, string>(1, "English"));
 
-            if (_launcherLanguage == "es")
-                languageItems = languageItems.Select(i => new KeyValuePair<uint, string>(i.Key,
-                    i.Key == 5 ? "Espa\u00F1ol" : i.Key == 1 ? "Ingl\u00E9s" : i.Key == 2 ? "Japon\u00E9s" :
-                    i.Key == 4 ? "Franc\u00E9s" : i.Value)).ToList();
+            languageItems = languageItems.Select(i => new KeyValuePair<uint, string>(i.Key,
+                LauncherLocalizer.GameLanguageName(_launcherLanguage, i.Key, i.Value))).ToList();
             LanguageCombo.ItemsSource = languageItems;
             LanguageCombo.DisplayMemberPath = "Value";
             LanguageCombo.SelectedValuePath = "Key";
@@ -1508,7 +1506,7 @@ namespace DantesInferno.Launcher
             _config.Fullscreen = true;
             _config.InputBackend = "sdl";
             PopulateControls();
-            MessageBox.Show("Recommended settings applied.", "Recommended",
+            MessageBox.Show(Lt(LauncherLocalizer.RecommendedApplied), Lt(LauncherLocalizer.RecommendedTitle),
                 MessageBoxButton.OK, MessageBoxImage.Information);
         }
 

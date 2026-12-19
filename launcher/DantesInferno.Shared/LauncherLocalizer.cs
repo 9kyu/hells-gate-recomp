@@ -102,6 +102,9 @@ namespace DantesInferno
             CheckLogging = "check_logging",
             SettingsAppliedNote = "settings_applied_note",
             ResetToRecommended = "reset_to_recommended",
+            RecommendedApplied = "recommended_applied",
+            RecommendedTitle = "recommended_title",
+            LabelFpsOverlay = "label_fps_overlay",
             SaveSettings = "save_settings",
             UpdatesTitle = "updates_title",
             InstalledVersion = "installed_version",
@@ -222,6 +225,9 @@ namespace DantesInferno
                 { DropDlcTitle, "Drop DLC files, folders or archives here" },
                 { DropDlcHint, ".zip, .7z and .rar work too; only Dante's Inferno DLC is kept" },
                 { ResetToRecommended, "Reset to Recommended" },
+                { RecommendedApplied, "Recommended settings applied." },
+                { RecommendedTitle, "Recommended" },
+                { LabelFpsOverlay, "Show FPS and frame time" },
                 { SaveSettings, "Save Settings" },
                 { UpdatesTitle, "Check for Updates" },
                 { CheckForUpdates, "Check for Updates" },
@@ -333,6 +339,9 @@ namespace DantesInferno
                 { DropDlcTitle, "Arrastra aqu\u00ED archivos, carpetas o comprimidos de DLC" },
                 { DropDlcHint, "Tambi\u00E9n .zip, .7z y .rar; solo se guarda el DLC de Dante's Inferno" },
                 { ResetToRecommended, "Restaurar ajustes recomendados" },
+                { RecommendedApplied, "Ajustes recomendados aplicados." },
+                { RecommendedTitle, "Recomendado" },
+                { LabelFpsOverlay, "Mostrar FPS y tiempo por fotograma" },
                 { SaveSettings, "Guardar Ajustes" },
                 { UpdatesTitle, "Buscar actualizaciones" },
                 { CheckForUpdates, "Buscar actualizaciones" },
@@ -444,6 +453,9 @@ namespace DantesInferno
                 { DropDlcTitle, "Arraste aqui arquivos, pastas ou compactados de DLC" },
                 { DropDlcHint, "Tambem .zip, .7z e .rar; so o DLC de Dante's Inferno e mantido" },
                 { ResetToRecommended, "Restaurar Recomendado" },
+                { RecommendedApplied, "Configuracoes recomendadas aplicadas." },
+                { RecommendedTitle, "Recomendado" },
+                { LabelFpsOverlay, "Mostrar FPS e tempo de quadro" },
                 { SaveSettings, "Salvar Ajustes" },
                 { UpdatesTitle, "Verificar Atualizacoes" },
                 { CheckForUpdates, "Verificar Atualizacoes" },
@@ -555,6 +567,9 @@ namespace DantesInferno
                 { DropDlcTitle, "Deposez ici des fichiers, dossiers ou archives de DLC" },
                 { DropDlcHint, "Aussi .zip, .7z et .rar ; seul le DLC de Dante's Inferno est garde" },
                 { ResetToRecommended, "Restaurer les Parametres Recommandes" },
+                { RecommendedApplied, "Parametres recommandes appliques." },
+                { RecommendedTitle, "Recommande" },
+                { LabelFpsOverlay, "Afficher les FPS et le temps d'image" },
                 { SaveSettings, "Enregistrer les Parametres" },
                 { UpdatesTitle, "Verifier les Mises a Jour" },
                 { CheckForUpdates, "Verifier les Mises a Jour" },
@@ -666,6 +681,9 @@ namespace DantesInferno
                 { DropDlcTitle, "Trascina qui file, cartelle o archivi dei DLC" },
                 { DropDlcHint, "Anche .zip, .7z e .rar; si tengono solo i DLC di Dante's Inferno" },
                 { ResetToRecommended, "Ripristina Consigliate" },
+                { RecommendedApplied, "Impostazioni consigliate applicate." },
+                { RecommendedTitle, "Consigliate" },
+                { LabelFpsOverlay, "Mostra FPS e tempo per fotogramma" },
                 { SaveSettings, "Salva Impostazioni" },
                 { UpdatesTitle, "Cerca Aggiornamenti" },
                 { CheckForUpdates, "Cerca Aggiornamenti" },
@@ -691,6 +709,24 @@ namespace DantesInferno
                 { ImportIsoFailed, "Importazione della ISO non riuscita (codice {0}). Questi file non sono stati estratti correttamente:" },
             };
             _translations["it"] = it;
+        }
+
+        // Game (Xbox 360) language ids 1-6: English, Japanese, German, French,
+        // Spanish, Italian, named in each launcher language. English uses the
+        // disc's own names.
+        private static readonly Dictionary<string, string[]> _gameLanguageNames = new Dictionary<string, string[]>
+        {
+            { "es", new[] { "Ingl\u00E9s", "Japon\u00E9s", "Alem\u00E1n", "Franc\u00E9s", "Espa\u00F1ol", "Italiano" } },
+            { "pt", new[] { "Ingles", "Japones", "Alemao", "Frances", "Espanhol", "Italiano" } },
+            { "fr", new[] { "Anglais", "Japonais", "Allemand", "Francais", "Espagnol", "Italien" } },
+            { "it", new[] { "Inglese", "Giapponese", "Tedesco", "Francese", "Spagnolo", "Italiano" } },
+        };
+
+        public static string GameLanguageName(string language, uint id, string fallback)
+        {
+            string[] names;
+            return id >= 1 && id <= 6 && language != null && _gameLanguageNames.TryGetValue(language, out names)
+                ? names[id - 1] : fallback;
         }
 
         /// <summary>

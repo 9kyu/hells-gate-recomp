@@ -145,6 +145,7 @@ class SettledApply {
   void Schedule(std::function<void()> fn) {
     std::lock_guard lock(mutex_);
     pending_ = std::move(fn);
+    ++generation_;
     deadline_ = std::chrono::steady_clock::now() + kSettle;
     if (!worker_.joinable()) worker_ = std::thread([this] { Run(); });
     cv_.notify_one();
@@ -189,10 +190,18 @@ class SettledApply {
       if (std::chrono::steady_clock::now() < deadline_ || !pending_) continue;
       std::function<void()> fn = std::move(pending_);
       pending_ = nullptr;
+      const uint64_t generation = generation_;
       lock.unlock();
       {
         std::lock_guard menu_lock(g_mutex);
-        fn();
+        // A newer value scheduled while this one waited for g_mutex (and maybe
+        // already applied by Flush) wins: applying this one would undo it.
+        bool superseded;
+        {
+          std::lock_guard pending_lock(mutex_);
+          superseded = generation_ != generation;
+        }
+        if (!superseded) fn();
       }
       lock.lock();
     }
@@ -201,6 +210,7 @@ class SettledApply {
   std::mutex mutex_;
   std::condition_variable cv_;
   std::function<void()> pending_;
+  uint64_t generation_ = 0;  // Bumped by each Schedule.
   std::chrono::steady_clock::time_point deadline_;
   std::thread worker_;
   bool stop_ = false;

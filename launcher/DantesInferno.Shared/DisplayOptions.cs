@@ -390,7 +390,9 @@ namespace DantesInferno
                 add("render_target_path_d3d12", null);
                 add("native_render_scale", null);
                 int width, height;
-                string displayMode = DisplayResolutionFor(config, display, null);
+                // Only a mode this monitor has: a config written on another
+                // machine falls back to the native mode.
+                string displayMode = DisplayResolutionFor(config, display, BuildResolutionOptions(display));
                 string resolution = TryParseResolution(config.RenderResolution, out width, out height)
                     ? FormatResolution(width, height)
                     : displayMode;
